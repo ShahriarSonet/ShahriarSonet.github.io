@@ -1,0 +1,40 @@
+body {
+    font-family: 'Inter', sans-serif;
+    background-color: #f8fafc; /* slate-50 */
+}
+
+.chart-container {
+    position: relative;
+    width: 100%;
+    max-width: 48rem; /* max-w-3xl */
+    margin-left: auto;
+    margin-right: auto;
+    height: 24rem; /* h-96 */
+    max-height: 400px;
+}
+
+@media (max-width: 768px) {
+    .chart-container {
+        height: 20rem; /* h-80 */
+    }
+}
+
+.section-fade-in {
+    opacity: 0;
+    transform: translateY(20px);
+    transition: opacity 0.6s ease-out, transform 0.6s ease-out;
+}
+
+.section-fade-in.visible {
+    opacity: 1;
+    transform: translateY(0);
+}
+
+.contact-link {
+    color: #4f46e5; /* indigo-600 */
+    transition: color 0.3s;
+}
+
+.contact-link:hover {
+    color: #3730a3; /* indigo-800 */
+}
