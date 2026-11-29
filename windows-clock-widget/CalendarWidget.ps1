@@ -28,7 +28,7 @@ if (-not $createdNew) { return }
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
-$WidgetVersion = '1.3'
+$WidgetVersion = '1.4'
 $DOT = [string][char]0x00B7      # middle dot
 $DASH = [string][char]0x2013     # en dash
 $ELLIPSIS = [string][char]0x2026
@@ -103,6 +103,7 @@ $fetchScript = {
     $events  = New-Object System.Collections.Generic.List[object]
     $errors  = New-Object System.Collections.Generic.List[string]
     $sources = New-Object System.Collections.Generic.List[string]
+    $notes   = @{}
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $localTz = [TimeZoneInfo]::Local
 
@@ -138,43 +139,89 @@ $fetchScript = {
             if ($folders.Count -eq 0) { $folders.Add([pscustomobject]@{ Folder = $ns.GetDefaultFolder(9); Name = 'Outlook' }) }
 
             $seen = @{}
+            function Add-OutlookItem($it, [datetime]$st, [datetime]$en, [string]$srcName) {
+                if ($st -lt $RangeEnd -and $en -ge $RangeStart) {
+                    $key = "$($it.Subject)|$($st.Ticks)"
+                    if (-not $seen.ContainsKey($key)) {
+                        $seen[$key] = $true
+                        Add-Event $it.Subject $st $en ([bool]$it.AllDayEvent) $it.Location $srcName
+                        return 1
+                    }
+                }
+                return 0
+            }
+
             foreach ($fo in $folders) {
                 try {
-                    $items = $fo.Folder.Items
-                    $items.Sort('[Start]')
-                    $items.IncludeRecurrences = $true
-                    $restricted = $null
-                    foreach ($fmt in @('g', 'MM/dd/yyyy hh:mm tt')) {
-                        try {
-                            if ($fmt -eq 'g') { $s = $RangeStart.ToString('g'); $e = $RangeEnd.ToString('g') }
-                            else { $s = $RangeStart.ToString($fmt, $inv); $e = $RangeEnd.ToString($fmt, $inv) }
-                            $restricted = $items.Restrict("[Start] < '$e' AND [End] > '$s'")
-                            break
-                        } catch { }
-                    }
-                    if (-not $restricted) { continue }
+                    $added = 0
+                    $total = 0
+                    try { $total = [int]$fo.Folder.Items.Count } catch { }
 
-                    $n = 0
-                    $it = $restricted.GetFirst()
-                    while ($null -ne $it -and $n -lt 1500) {
-                        $n++
+                    # Method 1: Outlook's own date filter (fast, expands recurring events)
+                    $filters = @(
+                        "[Start] < '$($RangeEnd.ToString('g'))' AND [End] > '$($RangeStart.ToString('g'))'",
+                        "[Start] < '$($RangeEnd.ToString('MM/dd/yyyy hh:mm tt', $inv))' AND [End] > '$($RangeStart.ToString('MM/dd/yyyy hh:mm tt', $inv))'"
+                    )
+                    foreach ($filter in $filters) {
+                        if ($added -gt 0) { break }
                         try {
-                            $ms = $it.MeetingStatus
-                            if ($ms -ne 5 -and $ms -ne 7) {   # skip cancelled meetings
-                                $st = [datetime]$it.Start; $en = [datetime]$it.End
-                                if ($st -lt $RangeEnd -and $en -ge $RangeStart) {
-                                    $key = "$($it.Subject)|$($st.Ticks)"
-                                    if (-not $seen.ContainsKey($key)) {
-                                        $seen[$key] = $true
-                                        Add-Event $it.Subject $st $en ([bool]$it.AllDayEvent) $it.Location $fo.Name
+                            $items = $fo.Folder.Items
+                            $items.Sort('[Start]')
+                            $items.IncludeRecurrences = $true
+                            $restricted = $items.Restrict($filter)
+                            $n = 0
+                            $it = $restricted.GetFirst()
+                            while ($null -ne $it -and $n -lt 1500) {
+                                $n++
+                                try {
+                                    $ms = $it.MeetingStatus
+                                    if ($ms -ne 5 -and $ms -ne 7) {   # skip cancelled meetings
+                                        $added += Add-OutlookItem $it ([datetime]$it.Start) ([datetime]$it.End) $fo.Name
                                     }
-                                }
+                                } catch { }
+                                $it = $restricted.GetNext()
                             }
                         } catch { }
-                        $it = $restricted.GetNext()
                     }
+
+                    # Method 2: go through every item ourselves (slower, but doesn't depend on date formats)
+                    if ($added -eq 0 -and $total -gt 0) {
+                        $items = $fo.Folder.Items
+                        $n = 0
+                        foreach ($it in $items) {
+                            $n++
+                            if ($n -gt 5000) { break }
+                            try {
+                                if ($it.Class -ne 26) { continue }   # 26 = appointment
+                                $ms = $it.MeetingStatus
+                                if ($ms -eq 5 -or $ms -eq 7) { continue }
+                                if (-not $it.IsRecurring) {
+                                    $added += Add-OutlookItem $it ([datetime]$it.Start) ([datetime]$it.End) $fo.Name
+                                    continue
+                                }
+                                $pat = $it.GetRecurrencePattern()
+                                if ([datetime]$pat.PatternStartDate -ge $RangeEnd) { continue }
+                                if (-not $pat.NoEndDate -and [datetime]$pat.PatternEndDate -lt $RangeStart.Date) { continue }
+                                $tod = ([datetime]$it.Start).TimeOfDay
+                                for ($d = $RangeStart.Date; $d -lt $RangeEnd; $d = $d.AddDays(1)) {
+                                    try {
+                                        $occ = $pat.GetOccurrence($d + $tod)
+                                        if ($occ) { $added += Add-OutlookItem $occ ([datetime]$occ.Start) ([datetime]$occ.End) $fo.Name }
+                                    } catch { }   # no occurrence on this day
+                                }
+                            } catch { }
+                        }
+                    }
+
                     if (-not $sources.Contains($fo.Name)) { $sources.Add($fo.Name) }
-                } catch { }
+                    if ($total -eq 0) {
+                        $notes[$fo.Name] = "this Outlook calendar is empty. Open Outlook and check that it shows your events."
+                    } else {
+                        $notes[$fo.Name] = "$total item$(if ($total -ne 1) { 's' }) in this Outlook calendar"
+                    }
+                } catch {
+                    $errors.Add("Outlook ($($fo.Name)): $($_.Exception.Message)")
+                }
             }
             if ($sources.Count -eq 0) { $sources.Add('Outlook') }
         } catch {
@@ -512,6 +559,8 @@ $fetchScript = {
         if (-not $url) { continue }
         try {
             $u = $url.Trim() -replace '^webcal://', 'https://'
+            # Outlook gives an HTML link and an ICS link; the HTML one only works in a browser
+            $u = $u -replace '/calendar\.html(\?|$)', '/calendar.ics$1' -replace '/reachcalendar\.html(\?|$)', '/reachcalendar.ics$1'
             $text = Get-UrlText $u
             if ($text -notmatch 'BEGIN:VCALENDAR') {
                 if ($text -match '<html') { throw "the link opens a web page, not a calendar file. Use the ICS link (ends in .ics), not the HTML link." }
@@ -530,7 +579,9 @@ $fetchScript = {
     $summary = New-Object System.Collections.Generic.List[string]
     foreach ($src in $sources) {
         $cnt = @($events | Where-Object { $_.Source -eq $src }).Count
-        $summary.Add("$src`: $cnt event$(if ($cnt -ne 1) { 's' }) this view")
+        $line = "$src`: $cnt event$(if ($cnt -ne 1) { 's' }) this view"
+        if ($notes.ContainsKey($src)) { $line += " ($($notes[$src]))" }
+        $summary.Add($line)
     }
     $sources = $summary
 
