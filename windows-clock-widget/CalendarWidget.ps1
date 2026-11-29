@@ -28,6 +28,7 @@ if (-not $createdNew) { return }
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
+$WidgetVersion = '1.3'
 $DOT = [string][char]0x00B7      # middle dot
 $DASH = [string][char]0x2013     # en dash
 $ELLIPSIS = [string][char]0x2026
@@ -825,7 +826,7 @@ function Start-Fetch {
     $ps.Runspace = $rsp
     [void]$ps.AddScript($fetchScript.ToString()).AddArgument($rs).AddArgument($re).AddArgument([bool]$script:settings.UseOutlook).AddArgument([string[]]$urls)
     $script:fetch = @{ PS = $ps; Handle = $ps.BeginInvoke(); Start = $rs; End = $re; Month = $script:viewMonth }
-    if (-not $script:lastSync) { Set-Status ('Syncing' + $ELLIPSIS) $null }
+    if (-not $script:lastSync) { Set-Status ('Syncing' + $ELLIPSIS + '  v' + $WidgetVersion) $null }
 }
 
 function Ensure-Fetched {
@@ -867,7 +868,7 @@ function Complete-Fetch {
 
         $errs = @($res.Errors)
         $srcs = @($res.Sources)
-        $lines = @('Updated ' + (Format-Time $script:lastSync)) + $srcs + $errs
+        $lines = @('Updated ' + (Format-Time $script:lastSync) + '  ' + $DOT + '  v' + $WidgetVersion) + $srcs + $errs
         Set-Status ($lines -join "`n") ($lines -join "`n")
     }
     Render-Calendar
