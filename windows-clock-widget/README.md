@@ -8,7 +8,7 @@ Three separate Windows 11-style desktop widgets, built with PowerShell and WPF, 
 | **Analog clock** | `Start Analog Clock.vbs` | Round clock face with hands, numbers and the date. Right-click to change the size (Small to Extra large), switch between a smooth and a ticking second hand, or hide the second hand, numbers or date. |
 | **Calendar** | `Start Calendar.vbs` | Month calendar with your events. Days with events have a dot; click a day to see its events. |
 
-Both widgets follow your light/dark mode and accent color. You can drag either one anywhere, and each remembers where you put it. Right-click a widget for its options.
+All three widgets follow your light/dark mode and accent color. You can drag any of them anywhere, and each remembers where you put it. Right-click a widget for its options.
 
 ## Setup
 1. Copy this folder to a permanent place, such as `Documents\Widgets`.
