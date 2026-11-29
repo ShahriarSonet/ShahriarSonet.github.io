@@ -28,7 +28,7 @@ if (-not $createdNew) { return }
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
-$WidgetVersion = '1.4'
+$WidgetVersion = '1.5'
 $DOT = [string][char]0x00B7      # middle dot
 $DASH = [string][char]0x2013     # en dash
 $ELLIPSIS = [string][char]0x2026
@@ -38,7 +38,7 @@ $settingsDir  = Join-Path $env:APPDATA 'Win11ClockWidget'
 $settingsFile = Join-Path $settingsDir 'calendar.json'
 $script:settings = [ordered]@{
     Left = $null; Top = $null; Topmost = $false; Use24h = $false
-    UseOutlook = $true; IcsUrls = @(); RefreshMinutes = 10
+    UseOutlook = $true; IcsUrls = @(); RefreshMinutes = 10; BgOpacity = 90; Theme = 'System'
 }
 if (Test-Path $settingsFile) {
     try {
@@ -54,34 +54,105 @@ function Save-Settings {
 }
 function Get-IcsUrls { @($script:settings.IcsUrls | Where-Object { $_ -and "$_".Trim() }) }
 
-# --- Theme (light/dark + accent from Windows) ----------------------------------
-$isLight = $false
-try {
-    $isLight = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction Stop).AppsUseLightTheme -eq 1
-} catch { }
-
-$accent = [System.Windows.Media.Color]::FromRgb(0, 120, 212)
-try {
-    $abgr = [int64](Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\DWM' -ErrorAction Stop).AccentColor
-    if ($abgr -lt 0) { $abgr += 4294967296 }
-    $accent = [System.Windows.Media.Color]::FromRgb([byte]($abgr -band 0xFF), [byte](($abgr -shr 8) -band 0xFF), [byte](($abgr -shr 16) -band 0xFF))
-} catch { }
-
+# --- Theme (light/dark + accent from Windows, background transparency) --------
 $bc = New-Object System.Windows.Media.BrushConverter
 function Brush([string]$hex) { $bc.ConvertFromString($hex) }
-
-if ($isLight) {
-    $cardBg = Brush '#E6F3F3F3'; $cardBorder = Brush '#22000000'
-    $fg = Brush '#FF1B1B1B'; $fgSub = Brush '#B31B1B1B'; $dim = Brush '#591B1B1B'
-    $hover = Brush '#14000000'; $divider = Brush '#1A000000'
-} else {
-    $cardBg = Brush '#E6202020'; $cardBorder = Brush '#26FFFFFF'
-    $fg = Brush '#FFFFFFFF'; $fgSub = Brush '#C8FFFFFF'; $dim = Brush '#5CFFFFFF'
-    $hover = Brush '#1AFFFFFF'; $divider = Brush '#1FFFFFFF'
+function New-AlphaBrush([string]$rgb, [double]$alpha) {
+    $alpha = [Math]::Max(0.0, [Math]::Min(1.0, $alpha))
+    $col = [System.Windows.Media.Color]::FromArgb([byte][Math]::Round($alpha * 255),
+        [Convert]::ToByte($rgb.Substring(0, 2), 16), [Convert]::ToByte($rgb.Substring(2, 2), 16), [Convert]::ToByte($rgb.Substring(4, 2), 16))
+    New-Object System.Windows.Media.SolidColorBrush $col
 }
-$accentBrush = New-Object System.Windows.Media.SolidColorBrush $accent
-$lum = (0.299 * $accent.R + 0.587 * $accent.G + 0.114 * $accent.B) / 255
-$onAccent = if ($lum -gt 0.6) { Brush '#FF000000' } else { Brush '#FFFFFFFF' }
+
+function Get-ThemeInfo {
+    $light = $false
+    $mode = "$($script:settings.Theme)"
+    if ($mode -eq 'Light') { $light = $true }
+    elseif ($mode -ne 'Dark') {
+        try { $light = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction Stop).AppsUseLightTheme -eq 1 } catch { }
+    }
+    $acc = [System.Windows.Media.Color]::FromRgb(0, 120, 212)   # default Windows blue
+    try {
+        $abgr = [int64](Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\DWM' -ErrorAction Stop).AccentColor
+        if ($abgr -lt 0) { $abgr += 4294967296 }
+        $acc = [System.Windows.Media.Color]::FromRgb([byte]($abgr -band 0xFF), [byte](($abgr -shr 8) -band 0xFF), [byte](($abgr -shr 16) -band 0xFF))
+    } catch { }
+    [pscustomobject]@{ Light = $light; Accent = $acc; Key = "$light|$acc|$($script:settings.BgOpacity)" }
+}
+
+function Set-ThemeColors {
+    $t = Get-ThemeInfo
+    $script:themeKey = $t.Key
+    $script:isLight = $t.Light
+    $script:bgOpacity = [Math]::Max(0, [Math]::Min(100, [int]$script:settings.BgOpacity)) / 100.0
+    $op = $script:bgOpacity
+    if ($t.Light) {
+        $script:cardBg = New-AlphaBrush 'F3F3F3' $op
+        $script:cardBorder = New-AlphaBrush '000000' (0.13 * $op)
+        $script:fg = Brush '#FF1B1B1B'; $script:fgSub = Brush '#CC1B1B1B'; $script:dim = Brush '#661B1B1B'
+        $script:hover = Brush '#14000000'; $script:divider = Brush '#1A000000'
+    } else {
+        $script:cardBg = New-AlphaBrush '202020' $op
+        $script:cardBorder = New-AlphaBrush 'FFFFFF' (0.15 * $op)
+        $script:fg = Brush '#FFFFFFFF'; $script:fgSub = Brush '#D9FFFFFF'; $script:dim = Brush '#66FFFFFF'
+        $script:hover = Brush '#1AFFFFFF'; $script:divider = Brush '#1FFFFFFF'
+    }
+    $script:accentBrush = New-Object System.Windows.Media.SolidColorBrush $t.Accent
+    $lum = (0.299 * $t.Accent.R + 0.587 * $t.Accent.G + 0.114 * $t.Accent.B) / 255
+    $script:onAccent = if ($lum -gt 0.6) { Brush '#FF000000' } else { Brush '#FFFFFFFF' }
+}
+
+function New-CardShadow {
+    $sh = New-Object System.Windows.Media.Effects.DropShadowEffect
+    $sh.Direction = 270
+    if ($script:bgOpacity -lt 0.15) {
+        # Little or no background: a tight shadow around the text keeps it readable on any wallpaper
+        $sh.BlurRadius = 6; $sh.ShadowDepth = 1; $sh.Opacity = 0.8
+        $sh.Color = if ($script:isLight) { [System.Windows.Media.Colors]::White } else { [System.Windows.Media.Colors]::Black }
+    } else {
+        $sh.BlurRadius = 24; $sh.ShadowDepth = 4; $sh.Opacity = 0.35 * $script:bgOpacity
+    }
+    return $sh
+}
+
+# Right-click > Background / Theme menus
+function New-ChoiceMenu([string]$header, [string]$settingName, $choices) {
+    $parent = New-Object System.Windows.Controls.MenuItem
+    $parent.Header = $header
+    foreach ($ch in $choices) {
+        $mi = New-Object System.Windows.Controls.MenuItem
+        $mi.Header = $ch[0]
+        $mi.IsCheckable = $true
+        $mi.IsChecked = ("$($script:settings[$settingName])" -eq "$($ch[1])")
+        $mi.Tag = @{ Setting = $settingName; Value = $ch[1]; Group = $parent }
+        $mi.Add_Click({
+            $t = $this.Tag
+            $script:settings[$t.Setting] = $t.Value
+            foreach ($x in $t.Group.Items) { $x.IsChecked = ($x -eq $this) }
+            Save-Settings
+            Update-Theme
+        })
+        [void]$parent.Items.Add($mi)
+    }
+    return $parent
+}
+function Add-AppearanceMenus($menu) {
+    [void]$menu.Items.Add((New-ChoiceMenu 'Background' 'BgOpacity' @(
+        @('Solid', 100), @('90%', 90), @('75%', 75), @('50%', 50), @('25%', 25), @('Clear (text only)', 0))))
+    [void]$menu.Items.Add((New-ChoiceMenu 'Theme' 'Theme' @(
+        @('Match Windows', 'System'), @('Dark', 'Dark'), @('Light', 'Light'))))
+}
+
+# Follow Windows theme / accent color changes while running
+$script:nextThemeCheck = Get-Date
+function Test-ThemeChanged {
+    $now = Get-Date
+    if ($now -lt $script:nextThemeCheck) { return }
+    $script:nextThemeCheck = $now.AddSeconds(2)
+    if ((Get-ThemeInfo).Key -ne $script:themeKey) { Update-Theme }
+}
+
+Set-ThemeColors
 $transparent = [System.Windows.Media.Brushes]::Transparent
 
 # Colors for event sources (first one uses the Windows accent color)
@@ -660,14 +731,19 @@ foreach ($n in 'Card','MonthBtn','MonthText','PrevBtn','NextBtn','DayNames','Day
     $ui[$n] = $window.FindName($n)
 }
 
-$ui.Card.Background = $cardBg
-$ui.Card.BorderBrush = $cardBorder
-$ui.Divider.Background = $divider
-$ui.MonthText.Foreground = $fg
-$ui.AgendaHeader.Foreground = $fg
-$ui.StatusText.Foreground = $dim
+function Set-StaticColors {
+    $ui.Card.Background = $cardBg
+    $ui.Card.BorderBrush = $cardBorder
+    $ui.Card.Effect = New-CardShadow
+    $ui.Divider.Background = $divider
+    $ui.MonthText.Foreground = $fg
+    $ui.AgendaHeader.Foreground = $fg
+    $ui.StatusText.Foreground = $dim
+    foreach ($btn in $ui.PrevBtn, $ui.NextBtn, $ui.MonthBtn) { $btn.Foreground = $fg }
+    foreach ($t in $ui.DayNames.Children) { $t.Foreground = $fgSub }
+}
+Set-StaticColors
 foreach ($btn in $ui.PrevBtn, $ui.NextBtn, $ui.MonthBtn) {
-    $btn.Foreground = $fg
     $btn.Add_MouseEnter({ $this.Background = $hover })
     $btn.Add_MouseLeave({ $this.Background = $transparent })
 }
@@ -982,6 +1058,15 @@ $ui.Card.Add_MouseLeftButtonDown({
     Save-Settings
 })
 
+function Update-Theme {
+    Set-ThemeColors
+    $script:sourcePalette[0] = $accentBrush
+    $script:sourceColors = @{}
+    Set-StaticColors
+    Render-Calendar
+    Render-Agenda
+}
+
 # --- Context menu --------------------------------------------------------------
 $startupLnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'Calendar Widget.lnk'
 $launcherVbs = Join-Path $PSScriptRoot 'Start Calendar.vbs'
@@ -1064,6 +1149,7 @@ $srcMenu = New-MenuItem 'Calendar sources' $false $false $null
 
 [void]$menu.Items.Add((New-MenuItem 'Refresh now' $false $false { Update-All }))
 [void]$menu.Items.Add((New-Object System.Windows.Controls.Separator))
+Add-AppearanceMenus $menu
 [void]$menu.Items.Add((New-MenuItem '24-hour times' $true ([bool]$script:settings.Use24h) {
     $script:settings.Use24h = $this.IsChecked; Save-Settings; Render-Agenda }))
 [void]$menu.Items.Add((New-MenuItem 'Always on top' $true ([bool]$script:settings.Topmost) {
@@ -1086,6 +1172,7 @@ $ui.Card.ContextMenu = $menu
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(500)
 $timer.Add_Tick({
+    Test-ThemeChanged
     if ($script:fetch -and $script:fetch.Handle.IsCompleted) { Complete-Fetch }
 
     $now = Get-Date

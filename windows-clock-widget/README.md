@@ -10,6 +10,11 @@ Three separate Windows 11-style desktop widgets, built with PowerShell and WPF, 
 
 All three widgets follow your light/dark mode and accent color. You can drag any of them anywhere, and each remembers where you put it. Right-click a widget for its options.
 
+## Appearance
+Right-click any widget to change how it looks:
+- **Background:** Solid, 90% (the default), 75%, 50%, 25%, or **Clear (text only)**. With Clear, the text gets a soft shadow so it stays readable on your wallpaper.
+- **Theme:** **Match Windows** (the default), **Dark** or **Light**. With Match Windows, a widget switches as soon as you change Windows between light and dark mode or pick a new accent color. You don't need to restart it. If you use the Clear background, choose the theme that suits your wallpaper: Dark gives white text and Light gives dark text.
+
 ## Setup
 1. Copy this folder to a permanent place, such as `Documents\Widgets`.
 2. If you downloaded it as a zip, right-click each `.ps1` file, choose **Properties**, and tick **Unblock**.
