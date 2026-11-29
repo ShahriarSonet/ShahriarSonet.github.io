@@ -1,10 +1,11 @@
 # Windows 11 Clock + Calendar Widgets
 
-Two separate Windows 11-style desktop widgets, built with PowerShell and WPF, which come with Windows. There's nothing to install.
+Three separate Windows 11-style desktop widgets, built with PowerShell and WPF, which come with Windows. There's nothing to install.
 
 | Widget | Start it with | What it shows |
 |---|---|---|
 | **Clock** | `Start Clock.vbs` | Large time and full date |
+| **Analog clock** | `Start Analog Clock.vbs` | Round clock face with hands, numbers and the date. Right-click to change the size (Small to Extra large), switch between a smooth and a ticking second hand, or hide the second hand, numbers or date. |
 | **Calendar** | `Start Calendar.vbs` | Month calendar with your events. Days with events have a dot; click a day to see its events. |
 
 Both widgets follow your light/dark mode and accent color. You can drag either one anywhere, and each remembers where you put it. Right-click a widget for its options.
@@ -12,7 +13,7 @@ Both widgets follow your light/dark mode and accent color. You can drag either o
 ## Setup
 1. Copy this folder to a permanent place, such as `Documents\Widgets`.
 2. If you downloaded it as a zip, right-click each `.ps1` file, choose **Properties**, and tick **Unblock**.
-3. Double-click `Start Clock.vbs` and `Start Calendar.vbs`.
+3. Double-click the `.vbs` file for each widget you want, such as `Start Analog Clock.vbs` and `Start Calendar.vbs`.
 4. To launch a widget automatically at sign-in, right-click it and choose **Start with Windows**.
 
 ## Getting events from your school (Microsoft 365) account
@@ -37,7 +38,7 @@ If there's no **Publish a calendar** section, your school has turned publishing 
 Events refresh every 10 minutes. To update them sooner, right-click the widget and choose **Refresh now**.
 
 ## Settings
-Settings are stored in `%APPDATA%\Win11ClockWidget\` (`clock.json` and `calendar.json`). To change how often events refresh, edit `RefreshMinutes` in `calendar.json`.
+Settings are stored in `%APPDATA%\Win11ClockWidget\` (`clock.json`, `analog.json` and `calendar.json`). To change how often events refresh, edit `RefreshMinutes` in `calendar.json`.
 
 ## Troubleshooting
 - **Nothing happens when you double-click a .vbs file:** newer Windows builds can turn VBScript off. Run the widget directly instead:
