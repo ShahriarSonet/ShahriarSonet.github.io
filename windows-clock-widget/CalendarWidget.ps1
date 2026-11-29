@@ -458,25 +458,80 @@ $fetchScript = {
     }
 
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+    try { [Net.ServicePointManager]::Expect100Continue = $false } catch { }
+
+    # Some servers and school/office network proxies reject PowerShell's default web
+    # request (for example with "417 Expectation Failed"), so try several ways.
+    function Get-UrlText([string]$u) {
+        $fails = New-Object System.Collections.Generic.List[string]
+        $browserUA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 Edg/124.0'
+        $attempts = @(
+            @{ UA = $browserUA; Proxy = $true },
+            @{ UA = $browserUA; Proxy = $false },
+            @{ UA = $null; Proxy = $true }
+        )
+        foreach ($a in $attempts) {
+            try {
+                $req = [System.Net.HttpWebRequest]([System.Net.WebRequest]::Create($u))
+                $req.Method = 'GET'
+                $req.ServicePoint.Expect100Continue = $false
+                $req.AllowAutoRedirect = $true
+                $req.Accept = 'text/calendar, text/plain, */*'
+                $req.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
+                $req.Timeout = 30000
+                if ($a.UA) { $req.UserAgent = $a.UA }
+                if (-not $a.Proxy) { $req.Proxy = $null }
+                $resp = $req.GetResponse()
+                try {
+                    $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+                    return $sr.ReadToEnd()
+                } finally { $resp.Close() }
+            } catch {
+                $ex = $_.Exception
+                while ($ex.InnerException) { $ex = $ex.InnerException }
+                if (-not $fails.Contains($ex.Message)) { $fails.Add($ex.Message) }
+            }
+        }
+        # Last resort: curl.exe, which ships with Windows 10 and 11
+        $curl = Join-Path $env:WINDIR 'System32\curl.exe'
+        if (Test-Path $curl) {
+            $tmp = [System.IO.Path]::GetTempFileName()
+            try {
+                $out = & $curl --silent --show-error --location --fail --max-time 30 --user-agent $browserUA --output $tmp $u 2>&1
+                if ($LASTEXITCODE -eq 0) { return [System.IO.File]::ReadAllText($tmp, [System.Text.Encoding]::UTF8) }
+                $fails.Add("curl: $(($out | Out-String).Trim())")
+            } finally { Remove-Item $tmp -ErrorAction SilentlyContinue }
+        }
+        throw ($fails -join ' / ')
+    }
+
     $i = 0
     foreach ($url in @($IcsUrls)) {
         $i++
         if (-not $url) { continue }
         try {
             $u = $url.Trim() -replace '^webcal://', 'https://'
-            $wc = New-Object System.Net.WebClient
-            $wc.Encoding = [System.Text.Encoding]::UTF8
-            $wc.Headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) CalendarWidget'
-            $text = $wc.DownloadString($u)
-            if ($text -notmatch 'BEGIN:VCALENDAR') { throw "the link didn't return a calendar (.ics) file." }
+            $text = Get-UrlText $u
+            if ($text -notmatch 'BEGIN:VCALENDAR') {
+                if ($text -match '<html') { throw "the link opens a web page, not a calendar file. Use the ICS link (ends in .ics), not the HTML link." }
+                throw "the link didn't return a calendar (.ics) file."
+            }
             $calName = "Calendar $i"
             if ($text -match '(?m)^X-WR-CALNAME:(.+?)\r?$') { $calName = (Get-IcsText $matches[1]) }
             Read-Ics $text $calName
             $sources.Add($calName)
         } catch {
-            $errors.Add("Calendar link $i`: $($_.Exception.Message)")
+            $errors.Add("Calendar link $i couldn't be downloaded: $($_.Exception.Message)")
         }
     }
+
+    # Report how many events each source gave, so it's easy to see which account was read
+    $summary = New-Object System.Collections.Generic.List[string]
+    foreach ($src in $sources) {
+        $cnt = @($events | Where-Object { $_.Source -eq $src }).Count
+        $summary.Add("$src`: $cnt event$(if ($cnt -ne 1) { 's' }) this view")
+    }
+    $sources = $summary
 
     [pscustomobject]@{ Events = $events.ToArray(); Errors = $errors.ToArray(); Sources = $sources.ToArray() }
 }
@@ -812,11 +867,8 @@ function Complete-Fetch {
 
         $errs = @($res.Errors)
         $srcs = @($res.Sources)
-        if ($errs.Count -gt 0) {
-            Set-Status $errs[0] ($errs -join "`n")
-        } else {
-            Set-Status ('Updated ' + (Format-Time $script:lastSync) + '  ' + $DOT + '  ' + ($srcs -join ', ')) $null
-        }
+        $lines = @('Updated ' + (Format-Time $script:lastSync)) + $srcs + $errs
+        Set-Status ($lines -join "`n") ($lines -join "`n")
     }
     Render-Calendar
     Render-Agenda
