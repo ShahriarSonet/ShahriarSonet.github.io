@@ -1,0 +1,76 @@
+name: Build Exhale.exe (Windows)
+
+on:
+  push:
+    paths:
+      - "exhale/**"
+      - ".github/workflows/build-exhale.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: exhale
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt pyinstaller pillow
+
+      - name: Test Windows features
+        run: python tools/windows_smoke_test.py
+
+      - name: Draw icon
+        run: python make_icon.py
+
+      - name: Build single Exhale.exe
+        run: >
+          python -m PyInstaller --noconfirm --onefile --windowed --name Exhale
+          --icon exhale.ico --add-data "exhale.ico;." --collect-data customtkinter exhale.py
+
+      - name: Start Exhale.exe and check it works
+        shell: pwsh
+        run: |
+          $out = Join-Path $PWD "selftest.txt"
+          $env:EXHALE_SELFTEST = $out
+          $p = Start-Process -FilePath "dist\Exhale.exe" -PassThru
+          for ($i = 0; $i -lt 120 -and -not (Test-Path $out); $i++) { Start-Sleep -Seconds 1 }
+          Start-Sleep -Milliseconds 800
+          try {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save((Join-Path $PWD "screenshot.png"))
+          } catch { Write-Host "Screenshot failed: $_" }
+          if (-not (Test-Path $out)) {
+            Get-Content "$env:LOCALAPPDATA\Exhale\cleanup-log.txt" -ErrorAction SilentlyContinue
+            throw "Exhale.exe did not finish its self-test"
+          }
+          Get-Content $out
+          if ((Get-Content $out -TotalCount 1) -ne "OK") { throw "Self-test did not complete a scan" }
+          if (-not $p.WaitForExit(20000)) { $p.Kill(); throw "Exhale.exe did not close" }
+          Get-Item dist\Exhale.exe | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Exhale-exe
+          path: exhale/dist/Exhale.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-screenshot
+          path: exhale/screenshot.png
+          if-no-files-found: ignore

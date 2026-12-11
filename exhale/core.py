@@ -1,5 +1,5 @@
 """
-Slow PC Helper - core logic (no GUI code in this file).
+Exhale - core logic (no GUI code in this file).
 
 Everything here only *looks* at the system unless a function name starts
 with an action verb (close_, delete_, purge_, set_). The GUI always shows the
@@ -30,7 +30,7 @@ if IS_WINDOWS:
     import winreg
     from ctypes import wintypes
 
-APP_NAME = "Slow PC Helper"
+APP_NAME = "Exhale"
 GB = 1024 ** 3
 MB = 1024 ** 2
 
@@ -41,7 +41,7 @@ MB = 1024 ** 2
 
 def app_data_dir() -> str:
     base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".local", "share")
-    path = os.path.join(base, "SlowPCHelper")
+    path = os.path.join(base, "Exhale")
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -140,6 +140,7 @@ class Overview:
     disk_free: int
     disk_used_pct: float
     standby: int | None = None  # Windows standby (cache) memory, if readable
+    drives: list = field(default_factory=list)   # every drive, see list_drives()
     verdicts: list = field(default_factory=list)  # [(level, text)] level in ok/warn/bad
 
 
@@ -147,6 +148,67 @@ def system_drive() -> str:
     if IS_WINDOWS:
         return (os.environ.get("SystemDrive") or "C:") + "\\"
     return "/"
+
+
+@dataclass
+class Drive:
+    path: str          # e.g. "D:\\"
+    letter: str        # e.g. "D:"
+    label: str         # volume name, e.g. "Data" (may be empty)
+    kind: str          # "fixed" or "removable"
+    total: int
+    free: int
+    used_pct: float
+    is_system: bool
+
+
+def _volume_label(path: str) -> str:
+    if not IS_WINDOWS:
+        return ""
+    buf = ctypes.create_unicode_buffer(261)
+    try:
+        ok = ctypes.windll.kernel32.GetVolumeInformationW(ctypes.c_wchar_p(path), buf, 261,
+                                                          None, None, None, None, 0)
+        return buf.value if ok else ""
+    except Exception:
+        return ""
+
+
+def list_drives() -> list[Drive]:
+    """All local drives (internal disks and USB drives). Skips CD/DVD and network drives."""
+    sysdrive = os.path.normcase(system_drive())
+    out, seen = [], set()
+    try:
+        parts = psutil.disk_partitions(all=False)
+    except Exception:
+        parts = []
+    for p in parts:
+        opts = (p.opts or "").lower()
+        if "cdrom" in opts or "remote" in opts or not p.fstype:
+            continue
+        if not IS_WINDOWS and (p.mountpoint.startswith(("/proc", "/sys", "/dev", "/run", "/snap"))
+                               or p.fstype in ("squashfs", "overlay", "tmpfs")):
+            continue
+        key = os.path.normcase(p.mountpoint)
+        if key in seen:
+            continue
+        try:
+            du = psutil.disk_usage(p.mountpoint)
+        except (OSError, PermissionError):
+            continue  # e.g. an empty card reader
+        if du.total <= 0:
+            continue
+        seen.add(key)
+        letter = p.mountpoint.rstrip("\\") if IS_WINDOWS else p.mountpoint
+        out.append(Drive(path=p.mountpoint, letter=letter, label=_volume_label(p.mountpoint),
+                         kind="removable" if "removable" in opts else "fixed", total=du.total, free=du.free,
+                         used_pct=du.percent, is_system=key == sysdrive))
+    if not any(d.is_system for d in out):  # always include the system drive
+        du = psutil.disk_usage(system_drive())
+        out.append(Drive(system_drive(), system_drive().rstrip("\\") or "/", _volume_label(system_drive()),
+                         "fixed", du.total, du.free, du.percent, True))
+    out.sort(key=lambda d: (not d.is_system, d.letter.lower()))
+    return out
 
 
 def get_overview(cpu_interval: float = 0.5) -> Overview:
@@ -173,6 +235,7 @@ def get_overview(cpu_interval: float = 0.5) -> Overview:
     if ml:
         ov.standby = ml["standby"]
         ov.ram_free = ml["free"]
+    ov.drives = list_drives()
     ov.verdicts = make_verdicts(ov)
     return ov
 
@@ -190,12 +253,16 @@ def make_verdicts(ov: Overview) -> list:
         v.append(("bad", f"CPU is very busy ({ov.cpu_pct:.0f}%). Look for programs with high CPU % on the Apps page."))
     elif ov.cpu_pct >= 60:
         v.append(("warn", f"CPU is fairly busy ({ov.cpu_pct:.0f}%)."))
-    free_pct = 100 - ov.disk_used_pct
-    if free_pct < 10:
-        v.append(("bad", f"Drive {ov.disk_path} is almost full ({fmt_bytes(ov.disk_free)} free). "
-                         "Windows slows down when the system drive is nearly full. Clearing junk files will help."))
-    elif free_pct < 20:
-        v.append(("warn", f"Drive {ov.disk_path} is getting full ({fmt_bytes(ov.disk_free)} free)."))
+    drives = ov.drives or [Drive(ov.disk_path, ov.disk_path.rstrip("\\"), "", "fixed", ov.disk_total,
+                                 ov.disk_free, ov.disk_used_pct, True)]
+    for d in drives:
+        free_pct = 100 - d.used_pct
+        if free_pct < 10:
+            extra = (" Windows slows down when the system drive is nearly full. Clearing junk files will help."
+                     if d.is_system else "")
+            v.append(("bad", f"Drive {d.letter} is almost full ({fmt_bytes(d.free)} free).{extra}"))
+        elif free_pct < 20 and d.is_system:
+            v.append(("warn", f"Drive {d.letter} is getting full ({fmt_bytes(d.free)} free)."))
     if ov.swap_total and ov.swap_pct >= 80:
         v.append(("warn", f"The page file is {ov.swap_pct:.0f}% used, so Windows is using the disk as extra RAM, which is slow."))
     if all(level == "ok" for level, _ in v):
@@ -415,7 +482,7 @@ class ProcGroup:
 
 def classify(base: str, owned_by_user: bool, own: bool) -> tuple[str, str]:
     if own:
-        return PROTECTED, "this program (Slow PC Helper)"
+        return PROTECTED, "this program (Exhale)"
     if base in PROTECTED_NAMES:
         return PROTECTED, "part of Windows or a driver"
     if not owned_by_user:

@@ -1,9 +1,8 @@
 """
-Slow PC Helper - a monochrome + red, dot-matrix styled app that shows what is
-slowing your PC down and, only after you review and confirm, clears what you
-selected.
+Exhale - a monochrome + red, dot-matrix styled app that shows what is slowing
+your PC down and, only after you review and confirm, clears what you selected.
 
-Run:  py slow_pc_helper.py     (or double-click "Start Slow PC Helper.bat")
+Run:  Exhale.exe, or  py exhale.py  (or double-click "Start Exhale.bat")
 """
 
 from __future__ import annotations
@@ -50,6 +49,12 @@ def F(size: int, weight: str = "normal", mono: bool = False) -> ctk.CTkFont:
     if key not in _fonts:
         _fonts[key] = ctk.CTkFont(family=MONO if mono else BODY, size=size, weight=weight)
     return _fonts[key]
+
+
+def resource_path(name: str) -> str:
+    """Path to a file shipped with the app (works inside the single .exe too)."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
 
 
 def level_color(pct: float, warn=75) -> str:
@@ -160,6 +165,12 @@ class App(ctk.CTk):
         self.title(core.APP_NAME + ("  (Administrator)" if core.is_admin() else ""))
         self.geometry("1240x820")
         self.minsize(1060, 700)
+        icon = resource_path("exhale.ico")
+        if core.IS_WINDOWS and os.path.exists(icon):
+            try:
+                self.iconbitmap(icon)
+            except tk.TclError:
+                pass
 
         self.groups: list[core.ProcGroup] = []
         self.junk: list[core.JunkTarget] = []
@@ -188,6 +199,15 @@ class App(ctk.CTk):
         self.after(600, self._blink)
         core.log.info("App started (admin=%s)", core.is_admin())
 
+    def report_callback_exception(self, exc, val, tb):
+        """Any unexpected error is logged and shown instead of failing silently."""
+        text = "".join(traceback.format_exception(exc, val, tb))
+        core.log.error("UI error: %s", text)
+        try:
+            self.message("Something went wrong", text[-1200:], RED)
+        except Exception:
+            pass
+
     # ------------------------------------------------------------ layout
     def _build_sidebar(self):
         sb = ctk.CTkFrame(self, fg_color=SIDE, corner_radius=0, width=236, border_width=0)
@@ -202,8 +222,8 @@ class App(ctk.CTk):
         row.pack(anchor="w")
         self.rec = tk.Canvas(row, width=int(12 * SC), height=int(12 * SC), bg=SIDE, highlightthickness=0)
         self.rec.pack(side="left", padx=(0, 8))
-        dots(row, "SLOW PC", 3.4, WHITE, SIDE, gap=0.9).pack(side="left")
-        caps(logo, "Helper  /  speed up, safely", DIM, 10).pack(anchor="w", pady=(6, 0))
+        dots(row, "EXHALE", 3.6, WHITE, SIDE, gap=0.9).pack(side="left")
+        caps(logo, "Give your PC room to breathe", DIM, 10).pack(anchor="w", pady=(6, 0))
 
         self.nav: dict = {}
         for key, text in self.PAGES:
@@ -318,8 +338,19 @@ class App(ctk.CTk):
         self.boost_btn.pack()
         caps(btns, "You review before it runs", DIM, 10).pack(pady=(8, 0))
 
+        drives = card(page)
+        drives.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(0, 12))
+        dh = ctk.CTkFrame(drives, fg_color="transparent")
+        dh.pack(fill="x", padx=24, pady=(18, 8))
+        caps(dh, "Drives", TEXT, 12).pack(side="left")
+        self.drives_count = caps(dh, "", DIM, 10)
+        self.drives_count.pack(side="right")
+        self.drives_box = ctk.CTkFrame(drives, fg_color="transparent")
+        self.drives_box.pack(fill="x", padx=24, pady=(0, 20))
+        self.drives_box.grid_columnconfigure(2, weight=1)
+
         heavy = card(page)
-        heavy.grid(row=2, column=0, columnspan=4, sticky="ew")
+        heavy.grid(row=3, column=0, columnspan=4, sticky="ew")
         head = ctk.CTkFrame(heavy, fg_color="transparent")
         head.pack(fill="x", padx=24, pady=(18, 8))
         caps(head, "Using the most memory", TEXT, 12).pack(side="left")
@@ -489,6 +520,7 @@ class App(ctk.CTk):
             self.sel_groups &= {g.key for g in self.groups if g.category != PROTECTED}
             self.sel_junk &= {t.key for t in self.junk if not t.unavailable and t.size}
             self._show_overview(self.overview)
+            self._fill_drives()
             self._fill_heavy()
             self._fill_apps()
             self._fill_junk()
@@ -542,6 +574,27 @@ class App(ctk.CTk):
             label(row, msg, 13, color=MUTED, wraplength=520, justify="left", anchor="w").pack(side="left", padx=8)
 
     # ------------------------------------------------------- home list
+    def _fill_drives(self):
+        for w in self.drives_box.winfo_children():
+            w.destroy()
+        drives = self.overview.drives if self.overview else []
+        self.drives_count.configure(text=f"{len(drives)} found")
+        for i, d in enumerate(drives):
+            dots(self.drives_box, d.letter if core.IS_WINDOWS else "/", 3.0, WHITE, CARD, gap=0.8).grid(
+                row=i, column=0, sticky="w", pady=8)
+            name = d.label or ("Local disk" if d.kind == "fixed" else "USB drive")
+            info = ctk.CTkFrame(self.drives_box, fg_color="transparent")
+            info.grid(row=i, column=1, sticky="w", padx=(16, 10))
+            label(info, name if core.IS_WINDOWS else d.letter, 13, "bold", anchor="w", height=18,
+                  width=170).pack(anchor="w")
+            kind = "Windows drive" if d.is_system else ("USB / removable" if d.kind == "removable" else "Drive")
+            caps(info, kind, RED if d.is_system else DIM, 9, height=14).pack(anchor="w")
+            bar = DotBar(self.drives_box, width=360, height=8, segments=40, bg=CARD, off=LINE, scale=SC)
+            bar.grid(row=i, column=2, sticky="ew", padx=10)
+            bar.set(d.used_pct / 100, RED if d.used_pct >= 90 else WHITE)
+            label(self.drives_box, f"{fmt_bytes(d.free)} free / {fmt_bytes(d.total)}", 11, "bold",
+                  RED if d.used_pct >= 90 else TEXT, mono=True, anchor="e", width=190).grid(row=i, column=3, sticky="e")
+
     def _fill_heavy(self):
         for w in self.heavy_box.winfo_children():
             w.destroy()
@@ -1045,13 +1098,49 @@ class App(ctk.CTk):
         line("Saved to History.", DIM, pad=(14, 14))
 
 
+def _self_test(app: App):
+    """EXHALE_SELFTEST=<file>: open, wait for the first scan, record what was found, then close.
+    Used by the automated Windows build to prove the .exe really starts."""
+    out = os.environ.get("EXHALE_SELFTEST")
+    started = time.time()
+
+    def check():
+        if (app.busy or not app.groups) and time.time() - started < 90:
+            app.after(500, check)
+            return
+        ov = app.overview
+        lines = [
+            "OK" if app.groups else "NO-SCAN",
+            f"admin={core.is_admin()}",
+            f"apps={len(app.groups)}",
+            f"drives={[(d.letter, d.label, d.kind, d.is_system) for d in (ov.drives if ov else [])]}",
+            f"junk={[(t.key, len(t.files), t.size, t.unavailable) for t in app.junk]}",
+            f"startup={len(app.startup)}",
+            f"standby={ov.standby if ov else None}",
+        ]
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        app.after(3000, app.destroy)  # leave a moment for a screenshot
+
+    app.after(500, check)
+
+
 def main():
     try:
         app = App()
-    except tk.TclError as e:
-        print("Could not open a window:", e)
+        if os.environ.get("EXHALE_SELFTEST"):
+            _self_test(app)
+        app.mainloop()
+    except Exception:
+        text = traceback.format_exc()
+        core.log.error("Fatal error: %s", text)
+        try:
+            from tkinter import messagebox
+            messagebox.showerror(core.APP_NAME, "Exhale couldn't start:\n\n" + text[-1500:]
+                                 + "\n\nDetails were saved to " + core.LOG_PATH)
+        except Exception:
+            print(text)
         sys.exit(1)
-    app.mainloop()
 
 
 if __name__ == "__main__":
