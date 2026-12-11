@@ -163,8 +163,11 @@ class App(ctk.CTk):
         global SC
         SC = ctk.ScalingTracker.get_window_scaling(self)
         self.title(core.APP_NAME + ("  (Administrator)" if core.is_admin() else ""))
-        self.geometry("1240x820")
-        self.minsize(1060, 700)
+        # fit the window to the screen (small laptop screens, 125-150% display scaling)
+        sw, sh = self.winfo_screenwidth() / SC, self.winfo_screenheight() / SC
+        w, h = int(min(1240, sw - 40)), int(min(820, sh - 90))
+        self.geometry(f"{w}x{h}+{max(0, int((sw - w) / 2 * SC))}+{max(0, int((sh - h - 40) / 2 * SC))}")
+        self.minsize(min(980, w), min(620, h))
         icon = resource_path("exhale.ico")
         if core.IS_WINDOWS and os.path.exists(icon):
             try:
