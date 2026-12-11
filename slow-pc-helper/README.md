@@ -1,6 +1,7 @@
 # Slow PC Helper (Windows 11)
 
-A modern dark-themed app for when your PC feels slow or laggy. It shows
+A retro monochrome-and-red app (dot-matrix numbers, dotted gauges, true black) for when your PC feels
+slow or laggy. It shows
 **what** is slowing your PC down and, only after you review a full list and
 click **Clean now**, clears exactly what you selected.
 
@@ -28,7 +29,7 @@ sidebar when you want them. Everything else works without admin.
 
 | Page | What you see | What it can do (only after you confirm) |
 |---|---|---|
-| **Home** | Round gauges for RAM, CPU, disk and page file (updated every few seconds), a plain-English verdict, the apps using the most memory, and the **Quick Boost** button | — |
+| **Home** | Dotted ring gauges for RAM, CPU, disk and page file (they turn red when high) (updated every few seconds), a plain-English verdict, the apps using the most memory, and the **Quick Boost** button | — |
 | **Apps** | Running programs, heaviest first: memory, CPU, how long each has been running, and a status (Safe to close / Careful / Protected) | Close the apps you tick |
 | **Junk files** | Temp files, browser caches, error reports, DirectX shader cache and the Recycle Bin, with sizes. **View files** lists every file. | Delete the locations you tick |
 | **Memory** | How much RAM Windows is using as standby cache (admin) | Clear the standby cache |
@@ -79,7 +80,8 @@ is nearly full.
 
 ## Files
 
-- `slow_pc_helper.py`: the window (customtkinter, dark theme)
+- `slow_pc_helper.py`: the window (customtkinter, monochrome + red theme)
+- `dotmatrix.py`: the dot-matrix lettering, dotted ring gauges and dotted bars (drawn in code, no font files)
 - `core.py`: scanning and cleaning logic
 - `Start Slow PC Helper.bat`: one-click launcher
 - `build_exe.bat`: optional .exe builder (PyInstaller)
