@@ -181,13 +181,13 @@ def make_verdicts(ov: Overview) -> list:
     v = []
     if ov.ram_used_pct >= 90:
         v.append(("bad", f"RAM is {ov.ram_used_pct:.0f}% full. This is very likely why your PC feels slow. "
-                         "Close some heavy programs (see the Programs tab)."))
+                         "Close some heavy programs (see the Apps page)."))
     elif ov.ram_used_pct >= 75:
         v.append(("warn", f"RAM is {ov.ram_used_pct:.0f}% full, which is getting high. Closing a heavy program or two will help."))
     else:
         v.append(("ok", f"RAM is fine ({ov.ram_used_pct:.0f}% used, {fmt_bytes(ov.ram_available)} available)."))
     if ov.cpu_pct >= 85:
-        v.append(("bad", f"CPU is very busy ({ov.cpu_pct:.0f}%). Look for programs with high CPU % in the Programs tab."))
+        v.append(("bad", f"CPU is very busy ({ov.cpu_pct:.0f}%). Look for programs with high CPU % on the Apps page."))
     elif ov.cpu_pct >= 60:
         v.append(("warn", f"CPU is fairly busy ({ov.cpu_pct:.0f}%)."))
     free_pct = 100 - ov.disk_used_pct
@@ -199,7 +199,7 @@ def make_verdicts(ov: Overview) -> list:
     if ov.swap_total and ov.swap_pct >= 80:
         v.append(("warn", f"The page file is {ov.swap_pct:.0f}% used, so Windows is using the disk as extra RAM, which is slow."))
     if all(level == "ok" for level, _ in v):
-        v.append(("ok", "Nothing looks overloaded right now. If it still feels slow, check CPU % in the Programs tab."))
+        v.append(("ok", "Nothing looks overloaded right now. If it still feels slow, check CPU % on the Apps page."))
     return v
 
 

@@ -1,6 +1,6 @@
 """
-Slow PC Helper - a windowed app that shows what is slowing your PC down
-and, only after you review and confirm, clears what you selected.
+Slow PC Helper - a modern dark windowed app that shows what is slowing your
+PC down and, only after you review and confirm, clears what you selected.
 
 Run:  py slow_pc_helper.py     (or double-click "Start Slow PC Helper.bat")
 """
@@ -14,78 +14,129 @@ import threading
 import time
 import tkinter as tk
 import traceback
-from tkinter import messagebox, ttk
+from tkinter import ttk
+
+import customtkinter as ctk
 
 import core
 from core import CAUTION, PROTECTED, fmt_bytes, fmt_duration
 
-if core.IS_WINDOWS:
-    try:  # crisp text on high-DPI screens
-        import ctypes
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        pass
+# ---------------------------------------------------------------- theme
+ctk.set_appearance_mode("dark")
 
-BG = "#f3f3f3"
-CARD = "#ffffff"
-TEXT = "#1a1a1a"
-MUTED = "#616161"
-ACCENT = "#0067c0"
-GOOD, WARN, BAD = "#0f7b0f", "#c27c00", "#c42b1c"
+BG = "#0d1016"          # window background
+SIDE = "#12161e"        # sidebar
+CARD = "#181d27"        # cards
+CARD2 = "#202634"       # raised / selected
+LINE = "#283043"        # borders, gauge track
+TEXT = "#eaeef6"
+MUTED = "#8a93a8"
+DIM = "#596179"
+ACCENT = "#7c5cff"
+ACCENT_H = "#6948f0"
+BLUE = "#4f8cff"
+GOOD, WARN, BAD = "#2fd47a", "#f5b041", "#ff5d6c"
 FONT = "Segoe UI" if core.IS_WINDOWS else "DejaVu Sans"
-CHECKED, UNCHECKED, LOCKED = "\u2611", "\u2610", "\u2298"
-SCALE = 1.0  # set from the screen DPI at start-up
+MONO = "Consolas" if core.IS_WINDOWS else "DejaVu Sans Mono"
+
+_fonts: dict = {}
 
 
-def px(n: float) -> int:
-    """Scale a pixel size for high-DPI screens (125%, 150% ...)."""
-    return int(round(n * SCALE))
+def F(size: int, weight: str = "normal") -> ctk.CTkFont:
+    key = (size, weight)
+    if key not in _fonts:
+        _fonts[key] = ctk.CTkFont(family=FONT, size=size, weight=weight)
+    return _fonts[key]
 
 
 def level_color(pct: float, warn=75, bad=90) -> str:
     return BAD if pct >= bad else WARN if pct >= warn else GOOD
 
 
-class StatCard(tk.Frame):
-    """A small white card: title, big value, colored bar, detail line."""
+def card(master, **kw) -> ctk.CTkFrame:
+    kw.setdefault("fg_color", CARD)
+    kw.setdefault("corner_radius", 14)
+    return ctk.CTkFrame(master, **kw)
+
+
+def label(master, text="", size=13, weight="normal", color=TEXT, **kw) -> ctk.CTkLabel:
+    return ctk.CTkLabel(master, text=text, font=F(size, weight), text_color=color, **kw)
+
+
+def pill(master, text, color) -> ctk.CTkLabel:
+    return ctk.CTkLabel(master, text=f"  {text}  ", font=F(11, "bold"), text_color=color,
+                        fg_color=CARD2, corner_radius=10, height=22)
+
+
+def primary_button(master, text, command, **kw) -> ctk.CTkButton:
+    kw.setdefault("height", 42)
+    return ctk.CTkButton(master, text=text, command=command, fg_color=ACCENT, hover_color=ACCENT_H,
+                         font=F(14, "bold"), corner_radius=12, **kw)
+
+
+def ghost_button(master, text, command, **kw) -> ctk.CTkButton:
+    kw.setdefault("height", 36)
+    return ctk.CTkButton(master, text=text, command=command, fg_color=CARD2, hover_color=LINE,
+                         text_color=TEXT, font=F(13), corner_radius=10, **kw)
+
+
+# ---------------------------------------------------------------- gauge
+class Gauge(ctk.CTkFrame):
+    """Card with a round ring gauge."""
+
+    SIZE = 132
+    RING = 12
 
     def __init__(self, master, title):
-        super().__init__(master, bg=CARD, highlightthickness=1, highlightbackground="#e0e0e0")
-        tk.Label(self, text=title, bg=CARD, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=12, pady=(10, 0))
-        self.value = tk.Label(self, text="-", bg=CARD, fg=TEXT, font=(FONT, 18, "bold"))
-        self.value.pack(anchor="w", padx=12)
-        self.bar = tk.Canvas(self, height=px(8), bg="#e6e6e6", highlightthickness=0)
-        self.bar.pack(fill="x", padx=12, pady=(2, 4))
-        self.detail = tk.Label(self, text="", bg=CARD, fg=MUTED, font=(FONT, 9), justify="left")
-        self.detail.pack(anchor="w", padx=12, pady=(0, 10))
-        self._pct, self._color = 0, GOOD
-        self.bar.bind("<Configure>", lambda e: self._draw())
+        super().__init__(master, fg_color=CARD, corner_radius=16)
+        label(self, title, 12, "bold", MUTED).pack(anchor="w", padx=16, pady=(14, 0))
+        self.scale = ctk.ScalingTracker.get_widget_scaling(self)
+        s = int(self.SIZE * self.scale)
+        self.canvas = tk.Canvas(self, width=s, height=s, bg=CARD, highlightthickness=0, bd=0)
+        self.canvas.pack(pady=(6, 2))
+        self.detail = label(self, "", 12, color=MUTED, justify="center")
+        self.detail.pack(pady=(0, 14), padx=10)
+        self._paint(0, "–", "", LINE)
 
-    def set(self, value, pct, detail, color):
-        self.value.config(text=value)
-        self.detail.config(text=detail)
-        self._pct, self._color = pct, color
-        self._draw()
+    def _paint(self, pct, big, small, color):
+        c, s, r = self.canvas, int(self.SIZE * self.scale), int(self.RING * self.scale)
+        c.delete("all")
+        pad = r // 2 + 3
+        box = (pad, pad, s - pad, s - pad)
+        c.create_oval(*box, outline=LINE, width=r)
+        pct = max(0.0, min(100.0, pct))
+        if pct >= 99.9:
+            c.create_oval(*box, outline=color, width=r)
+        elif pct > 0:
+            c.create_arc(*box, start=90, extent=-3.6 * pct, style="arc", outline=color, width=r)
+        c.create_text(s / 2, s / 2 - 6 * self.scale, text=big, fill=TEXT,
+                      font=(FONT, int(-24 * self.scale), "bold"))
+        c.create_text(s / 2, s / 2 + 18 * self.scale, text=small, fill=MUTED, font=(FONT, int(-12 * self.scale)))
 
-    def _draw(self):
-        self.bar.delete("all")
-        w = self.bar.winfo_width()
-        self.bar.create_rectangle(0, 0, w * max(0, min(100, self._pct)) / 100, px(8), fill=self._color, width=0)
+    def set(self, pct, big, small, detail, color):
+        self._paint(pct, big, small, color)
+        self.detail.configure(text=detail)
 
 
-class App(tk.Tk):
+# ---------------------------------------------------------------- app
+class App(ctk.CTk):
+    PAGES = (("home", "⌂   Home"), ("apps", "▦   Apps"), ("junk", "♲   Junk files"),
+             ("memory", "◎   Memory"), ("startup", "⏻   Startup"), ("history", "☰   History"))
+
+    PAGE_TEXT = {
+        "home": ("Overview", "How your PC is doing right now"),
+        "apps": ("Apps", "Running programs, heaviest first. Tick the ones to close."),
+        "junk": ("Junk files", "Temporary files and caches that are safe to delete"),
+        "memory": ("Memory cache", "What Windows keeps in spare RAM, and clearing it"),
+        "startup": ("Startup apps", "Programs that launch when you sign in"),
+        "history": ("History", "Everything this app has done"),
+    }
+
     def __init__(self):
-        super().__init__()
-        global SCALE
-        try:  # Tk reports pixels per point; 96 DPI = 1.333
-            SCALE = max(1.0, float(self.tk.call("tk", "scaling")) / (96 / 72))
-        except tk.TclError:
-            SCALE = 1.0
+        super().__init__(fg_color=BG)
         self.title(core.APP_NAME + ("  (Administrator)" if core.is_admin() else ""))
-        self.geometry(f"{px(1100)}x{px(760)}")
-        self.minsize(px(900), px(620))
-        self.configure(bg=BG)
-        self._setup_style()
+        self.geometry("1220x800")
+        self.minsize(1040, 680)
 
         self.groups: list[core.ProcGroup] = []
         self.junk: list[core.JunkTarget] = []
@@ -94,200 +145,260 @@ class App(tk.Tk):
         self.sel_junk: set[str] = set()
         self.force_var = tk.BooleanVar(value=False)
         self.purge_var = tk.BooleanVar(value=False)
-        self.show_protected_var = tk.BooleanVar(value=True)
+        self.show_sys_var = tk.BooleanVar(value=False)
+        self.show_small_var = tk.BooleanVar(value=False)
         self.overview: core.Overview | None = None
         self.busy = False
         self.q: queue.Queue = queue.Queue()
+        self._app_rows: dict = {}
+        self._junk_rows: dict = {}
 
-        self._build()
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        self._build_sidebar()
+        self._build_main()
+        self.show_page("home")
+
         self.after(100, self._poll_queue)
-        self.after(200, self.scan)
+        self.after(250, self.scan)
         self.after(3000, self._refresh_stats)
         core.log.info("App started (admin=%s)", core.is_admin())
 
-    # ------------------------------------------------------------------ UI
-    def _setup_style(self):
-        st = ttk.Style(self)
-        try:
-            st.theme_use("vista" if core.IS_WINDOWS else "clam")
-        except tk.TclError:
-            st.theme_use("clam")
-        st.configure(".", font=(FONT, 10))
-        st.configure("Treeview", rowheight=px(28), font=(FONT, 10))
-        st.configure("Treeview.Heading", font=(FONT, 10, "bold"))
-        st.configure("TNotebook.Tab", padding=(14, 6), font=(FONT, 10))
-        st.configure("Accent.TButton", font=(FONT, 11, "bold"), padding=(16, 8))
-        st.configure("Big.TButton", font=(FONT, 10), padding=(12, 6))
+    # ------------------------------------------------------------ layout
+    def _build_sidebar(self):
+        sb = ctk.CTkFrame(self, fg_color=SIDE, corner_radius=0, width=230)
+        sb.grid(row=0, column=0, sticky="nsw")
+        sb.grid_propagate(False)
+        sb.pack_propagate(False)
+        logo = ctk.CTkFrame(sb, fg_color="transparent")
+        logo.pack(fill="x", padx=18, pady=(24, 28))
+        ctk.CTkLabel(logo, text="⚡", font=F(20, "bold"), text_color="#ffffff", fg_color=ACCENT,
+                     corner_radius=10, width=42, height=42).pack(side="left")
+        txt = ctk.CTkFrame(logo, fg_color="transparent")
+        txt.pack(side="left", padx=12)
+        label(txt, "Slow PC Helper", 15, "bold", height=20).pack(anchor="w")
+        label(txt, "Speed up, safely", 11, color=MUTED, height=16).pack(anchor="w")
 
-    def _build(self):
-        # Header
-        head = tk.Frame(self, bg=BG)
-        head.pack(fill="x", padx=18, pady=(14, 6))
-        tk.Label(head, text=core.APP_NAME, bg=BG, fg=TEXT, font=(FONT, 20, "bold")).pack(side="left")
-        self.status_lbl = tk.Label(head, text="", bg=BG, fg=MUTED, font=(FONT, 10))
-        self.status_lbl.pack(side="left", padx=14, pady=(8, 0))
-        if core.IS_WINDOWS and not core.is_admin():
-            ttk.Button(head, text="Restart as admin", style="Big.TButton",
-                       command=self.restart_admin).pack(side="right", padx=(6, 0))
-        self.quick_btn = ttk.Button(head, text="⚡ Quick Boost", style="Big.TButton", command=self.quick_boost)
-        self.quick_btn.pack(side="right", padx=(6, 0))
-        self.scan_btn = ttk.Button(head, text="\u21BB Scan again", style="Big.TButton", command=self.scan)
-        self.scan_btn.pack(side="right")
+        self.nav: dict = {}
+        for key, text in self.PAGES:
+            b = ctk.CTkButton(sb, text=text, anchor="w", height=44, corner_radius=10, font=F(14),
+                              fg_color="transparent", hover_color=CARD, text_color=MUTED,
+                              command=lambda k=key: self.show_page(k))
+            b.pack(fill="x", padx=12, pady=2)
+            self.nav[key] = b
 
-        # Stat cards
-        cards = tk.Frame(self, bg=BG)
-        cards.pack(fill="x", padx=18, pady=4)
-        self.card_ram = StatCard(cards, "MEMORY (RAM)")
-        self.card_cpu = StatCard(cards, "CPU")
-        self.card_disk = StatCard(cards, "DISK " + core.system_drive())
-        self.card_swap = StatCard(cards, "PAGE FILE (disk used as RAM)")
-        for i, c in enumerate((self.card_ram, self.card_cpu, self.card_disk, self.card_swap)):
-            c.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0))
-            cards.columnconfigure(i, weight=1)
+        bottom = ctk.CTkFrame(sb, fg_color="transparent")
+        bottom.pack(side="bottom", fill="x", padx=14, pady=18)
+        if core.is_admin():
+            pill(bottom, "✔ Running as admin", GOOD).pack(anchor="w")
+        elif core.IS_WINDOWS:
+            label(bottom, "Some extras need admin rights.", 11, color=MUTED, wraplength=190,
+                  justify="left").pack(anchor="w")
+            ghost_button(bottom, "Restart as admin", self.restart_admin).pack(fill="x", pady=(6, 0))
 
-        # Verdict
-        self.verdict = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground="#e0e0e0")
-        self.verdict.pack(fill="x", padx=18, pady=8)
-        tk.Label(self.verdict, text="Scanning your PC…", bg=CARD, fg=MUTED, font=(FONT, 10)).pack(
-            anchor="w", padx=12, pady=8)
+    def _build_main(self):
+        main = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        main.grid(row=0, column=1, sticky="nsew")
+        main.grid_columnconfigure(0, weight=1)
+        main.grid_rowconfigure(1, weight=1)
 
-        # Footer (packed before notebook so it stays visible)
-        foot = tk.Frame(self, bg=BG)
-        foot.pack(side="bottom", fill="x", padx=18, pady=(4, 14))
-        self.summary_lbl = tk.Label(foot, text="Nothing selected yet.", bg=BG, fg=TEXT, font=(FONT, 10))
-        self.summary_lbl.pack(side="left")
-        self.clean_btn = ttk.Button(foot, text="Review & Clean…", style="Accent.TButton", command=self.review)
-        self.clean_btn.pack(side="right")
+        top = ctk.CTkFrame(main, fg_color="transparent")
+        top.grid(row=0, column=0, sticky="ew", padx=28, pady=(22, 10))
+        top.grid_columnconfigure(0, weight=1)
+        self.page_title = label(top, "", 26, "bold", height=34)
+        self.page_title.grid(row=0, column=0, sticky="w")
+        self.page_sub = label(top, "", 13, color=MUTED, height=18)
+        self.page_sub.grid(row=1, column=0, sticky="w")
+        right = ctk.CTkFrame(top, fg_color="transparent")
+        right.grid(row=0, column=1, rowspan=2, sticky="e")
+        self.status_lbl = label(right, "", 12, color=MUTED)
+        self.status_lbl.pack(side="left", padx=12)
+        self.spinner = ctk.CTkProgressBar(right, width=90, height=6, mode="indeterminate",
+                                          progress_color=ACCENT, fg_color=LINE)
+        self.scan_btn = ghost_button(right, "↻  Scan again", self.scan, width=130)
+        self.scan_btn.pack(side="left")
 
-        self.nb = ttk.Notebook(self)
-        self.nb.pack(fill="both", expand=True, padx=18, pady=(0, 4))
-        self._build_programs_tab()
-        self._build_junk_tab()
-        self._build_memory_tab()
-        self._build_startup_tab()
-        self._build_log_tab()
+        self.container = ctk.CTkFrame(main, fg_color="transparent")
+        self.container.grid(row=1, column=0, sticky="nsew", padx=28)
+        self.container.grid_columnconfigure(0, weight=1)
+        self.container.grid_rowconfigure(0, weight=1)
 
-    def _tab(self, title):
-        f = tk.Frame(self.nb, bg=CARD)
-        self.nb.add(f, text=title)
-        return f
+        # bottom action bar (shared by every page)
+        bar = card(main, corner_radius=16)
+        bar.grid(row=2, column=0, sticky="ew", padx=28, pady=(12, 22))
+        bar.grid_columnconfigure(0, weight=1)
+        self.summary_lbl = label(bar, "Nothing selected yet.", 13, color=MUTED, anchor="w")
+        self.summary_lbl.grid(row=0, column=0, sticky="w", padx=20, pady=14)
+        self.clear_btn = ghost_button(bar, "Clear selection", self.clear_selection, width=130)
+        self.clear_btn.grid(row=0, column=1, padx=6)
+        self.clean_btn = primary_button(bar, "Review & Clean  →", self.review, width=190)
+        self.clean_btn.grid(row=0, column=2, padx=(6, 14), pady=10)
 
-    def _hint(self, parent, text, side="top"):
-        tk.Label(parent, text=text, bg=CARD, fg=MUTED, font=(FONT, 9), justify="left", wraplength=px(1000)).pack(
-            side=side, anchor="w", padx=10, pady=(8, 4))
+        self.pages = {
+            "home": self._build_home(),
+            "apps": self._build_apps(),
+            "junk": self._build_junk(),
+            "memory": self._build_memory(),
+            "startup": self._build_startup(),
+            "history": self._build_history(),
+        }
 
-    def _tree(self, parent, cols):
-        frame = tk.Frame(parent, bg=CARD)
-        frame.pack(fill="both", expand=True, padx=10, pady=4)
-        tv = ttk.Treeview(frame, columns=[c[0] for c in cols], show="headings", selectmode="browse")
-        for key, title, width, anchor in cols:
-            tv.heading(key, text=title)
-            tv.column(key, width=px(width), anchor=anchor, stretch=key in ("note", "cmd", "name", "title"))
-        sb = ttk.Scrollbar(frame, orient="vertical", command=tv.yview)
-        tv.configure(yscrollcommand=sb.set)
-        tv.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        tv.tag_configure("protected", foreground="#9e9e9e")
-        tv.tag_configure("caution", foreground=WARN)
-        tv.tag_configure("off", foreground="#9e9e9e")
-        tv.tag_configure("checked", background="#e5f1fb")
-        return tv
+    def show_page(self, key):
+        for frame in self.pages.values():
+            frame.grid_forget()
+        self.pages[key].grid(row=0, column=0, sticky="nsew")
+        for k, b in self.nav.items():
+            active = k == key
+            b.configure(fg_color=CARD2 if active else "transparent", text_color=TEXT if active else MUTED,
+                        font=F(14, "bold" if active else "normal"))
+        title, sub = self.PAGE_TEXT[key]
+        self.page_title.configure(text=title)
+        self.page_sub.configure(text=sub)
+        if key == "history":
+            self._load_log()
 
-    def _build_programs_tab(self):
-        t = self._tab("  Programs  ")
-        self._hint(t, "Programs running right now, heaviest first. Click a row to tick it for closing. "
-                      "Programs are asked to close normally (like clicking X), so they can save. "
-                      "Greyed rows are part of Windows and are protected. Orange rows need care (see the note).")
-        opts = tk.Frame(t, bg=CARD)
-        opts.pack(fill="x", padx=10)
-        ttk.Checkbutton(opts, text="If a program hasn't closed after 8 seconds, force it to close "
-                                   "(unsaved work in it will be lost)", variable=self.force_var,
-                        command=self._update_summary).pack(side="left")
-        ttk.Checkbutton(opts, text="Show Windows/system processes", variable=self.show_protected_var,
-                        command=self._fill_programs).pack(side="right")
-        self._hint(t, "Memory is approximate: Windows shares some memory between processes, "
-                      "so totals for multi-process apps (like browsers) can be a bit higher than reality.",
-                   side="bottom")
-        self.tv_prog = self._tree(t, [
-            ("sel", "", 44, "center"), ("name", "Program", 220, "w"), ("count", "Processes", 95, "center"),
-            ("mem", "Memory", 100, "e"), ("cpu", "CPU", 70, "e"), ("age", "Running for", 110, "e"),
-            ("status", "Status", 110, "w"), ("note", "Note", 300, "w")])
-        self.tv_prog.bind("<Button-1>", self._toggle_program)
-        self.tv_prog.bind("<space>", lambda e: self._toggle_program(None))
+    # ------------------------------------------------------------- pages
+    def _build_home(self):
+        page = ctk.CTkScrollableFrame(self.container, fg_color="transparent", scrollbar_button_color=LINE)
+        page.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="g")
+        self.g_ram = Gauge(page, "MEMORY (RAM)")
+        self.g_cpu = Gauge(page, "CPU")
+        self.g_disk = Gauge(page, "DISK " + core.system_drive().rstrip("\\"))
+        self.g_swap = Gauge(page, "PAGE FILE")
+        for i, g in enumerate((self.g_ram, self.g_cpu, self.g_disk, self.g_swap)):
+            g.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 7, 0 if i == 3 else 7), pady=(4, 14))
 
-    def _build_junk_tab(self):
-        t = self._tab("  Junk files  ")
-        self._hint(t, "Temporary files and caches that are safe to delete. Click a row to tick it. "
-                      "Use 'View files' to see exactly which files would be deleted. "
-                      "Files in use are skipped automatically.")
-        row = tk.Frame(t, bg=CARD)
-        row.pack(side="bottom", fill="x", padx=10, pady=(0, 10))
-        self.tv_junk = self._tree(t, [
-            ("sel", "", 44, "center"), ("title", "Location", 260, "w"), ("files", "Files", 90, "e"),
-            ("size", "Size", 100, "e"), ("note", "Details", 460, "w")])
-        self.tv_junk.bind("<Button-1>", self._toggle_junk)
-        self.tv_junk.bind("<Double-1>", lambda e: "break")
-        ttk.Button(row, text="View files…", command=self.view_junk_files).pack(side="left")
-        self.junk_desc = tk.Label(row, text="", bg=CARD, fg=MUTED, font=(FONT, 9), justify="left", wraplength=px(850))
-        self.junk_desc.pack(side="left", padx=10)
+        hero = card(page, border_width=1, border_color=LINE)
+        hero.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(0, 14))
+        hero.grid_columnconfigure(0, weight=1)
+        self.verdict_box = ctk.CTkFrame(hero, fg_color="transparent")
+        self.verdict_box.grid(row=0, column=0, sticky="nsew", padx=22, pady=20)
+        label(self.verdict_box, "Scanning your PC…", 15, color=MUTED).pack(anchor="w")
+        btns = ctk.CTkFrame(hero, fg_color="transparent")
+        btns.grid(row=0, column=1, padx=22, pady=20, sticky="e")
+        self.boost_btn = primary_button(btns, "⚡  Quick Boost", self.quick_boost, width=220, height=56)
+        self.boost_btn.configure(font=F(17, "bold"))
+        self.boost_btn.pack()
+        label(btns, "You'll see everything before it runs", 11, color=MUTED).pack(pady=(6, 0))
 
-    def _build_memory_tab(self):
-        t = self._tab("  Memory cache  ")
-        txt = (
-            "How Windows uses RAM\n\n"
-            "Windows keeps recently used files in spare RAM (the 'standby' cache) so programs open faster. "
-            "This memory is handed back instantly whenever a program needs it, so it does NOT slow your PC down. "
-            "That's why the Programs tab matters most: closing a heavy program is what really frees memory.\n\n"
-            "Clearing the standby cache makes 'free' RAM jump up, and it can help in a few cases "
-            "(for example some games that stutter after long sessions). The downside: "
-            "apps may open a little slower for a while as the cache refills.\n"
-        )
-        tk.Label(t, text=txt, bg=CARD, fg=TEXT, font=(FONT, 10), justify="left", wraplength=px(980)).pack(
-            anchor="w", padx=16, pady=(14, 6))
-        self.mem_info = tk.Label(t, text="", bg=CARD, fg=TEXT, font=(FONT, 11, "bold"), justify="left")
-        self.mem_info.pack(anchor="w", padx=16, pady=6)
-        self.purge_chk = ttk.Checkbutton(t, text="Clear the standby memory cache (needs admin)",
-                                         variable=self.purge_var, command=self._update_summary)
-        self.purge_chk.pack(anchor="w", padx=16, pady=6)
+        heavy = card(page)
+        heavy.grid(row=2, column=0, columnspan=4, sticky="ew")
+        head = ctk.CTkFrame(heavy, fg_color="transparent")
+        head.pack(fill="x", padx=22, pady=(16, 6))
+        label(head, "Using the most memory", 15, "bold").pack(side="left")
+        ctk.CTkButton(head, text="See all apps →", command=lambda: self.show_page("apps"), width=120,
+                      fg_color="transparent", hover_color=CARD2, text_color=BLUE, font=F(13)).pack(side="right")
+        self.heavy_box = ctk.CTkFrame(heavy, fg_color="transparent")
+        self.heavy_box.pack(fill="x", padx=22, pady=(0, 18))
+        self.heavy_box.grid_columnconfigure(1, weight=1)
+        return page
 
-    def _build_startup_tab(self):
-        t = self._tab("  Startup apps  ")
-        self._hint(t, "Apps that start automatically when you sign in. Fewer startup apps means a faster boot "
-                      "and more free RAM. This uses the same switch as Task Manager's Startup tab, so you can "
-                      "turn any of them back on at any time. Changes apply the next time you sign in.")
-        row = tk.Frame(t, bg=CARD)
-        row.pack(side="bottom", fill="x", padx=10, pady=(0, 10))
-        self.tv_start = self._tree(t, [
-            ("name", "Name", 220, "w"), ("state", "Status", 90, "center"), ("src", "Where", 170, "w"),
-            ("cmd", "Command", 520, "w")])
-        self.tv_start.configure(selectmode="extended")
-        ttk.Button(row, text="Disable selected", command=lambda: self.set_startup(False)).pack(side="left")
-        ttk.Button(row, text="Enable selected", command=lambda: self.set_startup(True)).pack(side="left", padx=6)
+    def _build_apps(self):
+        page = ctk.CTkFrame(self.container, fg_color="transparent")
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(2, weight=1)
+        opts = card(page)
+        opts.grid(row=0, column=0, sticky="ew", pady=(4, 10))
+        sw = dict(progress_color=ACCENT, font=F(13), text_color=TEXT, fg_color=LINE)
+        ctk.CTkSwitch(opts, text="Force-close if an app doesn't close in 8 s (unsaved work is lost)",
+                      variable=self.force_var, command=self._update_summary, **sw).pack(
+            side="left", padx=18, pady=12)
+        ctk.CTkSwitch(opts, text="Windows processes", variable=self.show_sys_var,
+                      command=self._fill_apps, **sw).pack(side="right", padx=(4, 18))
+        ctk.CTkSwitch(opts, text="Small apps", variable=self.show_small_var,
+                      command=self._fill_apps, **sw).pack(side="right", padx=4)
 
-    def _build_log_tab(self):
-        t = self._tab("  History  ")
-        self._hint(t, "Everything this app has done is written to: " + core.LOG_PATH)
-        row = tk.Frame(t, bg=CARD)
-        row.pack(side="bottom", fill="x", padx=10, pady=(0, 10))
-        frame = tk.Frame(t, bg=CARD)
-        frame.pack(fill="both", expand=True, padx=10, pady=4)
-        self.log_text = tk.Text(frame, wrap="none", font=("Consolas" if core.IS_WINDOWS else "DejaVu Sans Mono", 9),
-                                relief="flat", bg="#fafafa")
-        sb = ttk.Scrollbar(frame, command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=sb.set)
-        self.log_text.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        ttk.Button(row, text="Refresh", command=self._load_log).pack(side="left")
+        header = ctk.CTkFrame(page, fg_color="transparent", height=20)
+        header.grid(row=1, column=0, sticky="ew", padx=(0, 22))
+        self._app_cols(header)
+        for col, text, sticky in ((1, "APP", "w"), (2, "MEMORY", "w"), (3, "CPU", "e"), (4, "RUNNING", "e"),
+                                  (5, "STATUS", "w")):
+            label(header, text, 11, "bold", DIM, height=18).grid(row=0, column=col, sticky=sticky, padx=6)
+        self.apps_list = ctk.CTkScrollableFrame(page, fg_color="transparent", scrollbar_button_color=LINE)
+        self.apps_list.grid(row=2, column=0, sticky="nsew")
+        self.apps_list.grid_columnconfigure(0, weight=1)
+        return page
+
+    @staticmethod
+    def _app_cols(frame):
+        for col, w, weight in ((0, 50, 0), (1, 260, 1), (2, 180, 0), (3, 70, 0), (4, 100, 0), (5, 130, 0)):
+            frame.grid_columnconfigure(col, minsize=w, weight=weight)
+
+    def _build_junk(self):
+        page = ctk.CTkScrollableFrame(self.container, fg_color="transparent", scrollbar_button_color=LINE)
+        page.grid_columnconfigure(0, weight=1)
+        self.junk_list = page
+        return page
+
+    def _build_memory(self):
+        page = ctk.CTkScrollableFrame(self.container, fg_color="transparent", scrollbar_button_color=LINE)
+        page.grid_columnconfigure((0, 1), weight=1, uniform="m")
+        self.mem_standby = self._stat_tile(page, "STANDBY CACHE", 0)
+        self.mem_free = self._stat_tile(page, "COMPLETELY EMPTY RAM", 1)
+        info = card(page)
+        info.grid(row=1, column=0, columnspan=2, sticky="ew", pady=14)
+        label(info, "How Windows uses RAM", 16, "bold").pack(anchor="w", padx=22, pady=(18, 6))
+        for t in (
+            "Windows keeps recently used files in spare RAM (the “standby” cache) so apps open faster. "
+            "It's handed back instantly when an app needs it, so it doesn't slow your PC down.",
+            "Closing a heavy app (Apps page) is what really frees memory.",
+            "Clearing the cache makes free RAM jump up and can help some games that stutter after long "
+            "sessions. Apps may open a little slower for a while as the cache refills.",
+        ):
+            label(info, "•  " + t, 13, color=MUTED, wraplength=820, justify="left").pack(
+                anchor="w", padx=22, pady=3)
+        self.purge_switch = ctk.CTkSwitch(info, text="Clear the standby memory cache when I clean",
+                                          variable=self.purge_var, command=self._update_summary,
+                                          progress_color=ACCENT, font=F(14, "bold"), text_color=TEXT,
+                                          fg_color=LINE)
+        self.purge_switch.pack(anchor="w", padx=22, pady=(16, 4))
+        self.purge_note = label(info, "", 12, color=WARN)
+        self.purge_note.pack(anchor="w", padx=22, pady=(0, 18))
+        return page
+
+    def _stat_tile(self, parent, title, col):
+        t = card(parent)
+        t.grid(row=0, column=col, sticky="ew", padx=(0, 7) if col == 0 else (7, 0), pady=(4, 0))
+        label(t, title, 12, "bold", MUTED).pack(anchor="w", padx=22, pady=(18, 0))
+        v = label(t, "–", 32, "bold")
+        v.pack(anchor="w", padx=22, pady=(0, 18))
+        return v
+
+    def _build_startup(self):
+        page = ctk.CTkFrame(self.container, fg_color="transparent")
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(1, weight=1)
+        note = card(page)
+        note.grid(row=0, column=0, sticky="ew", pady=(4, 10))
+        label(note, "Fewer startup apps means a faster boot and more free RAM. Flip a switch to turn one off. "
+                    "It's the same setting Task Manager uses, so you can turn it back on any time. "
+                    "Changes apply next time you sign in.", 13, color=MUTED, wraplength=860,
+              justify="left").pack(anchor="w", padx=20, pady=14)
+        self.startup_list = ctk.CTkScrollableFrame(page, fg_color="transparent", scrollbar_button_color=LINE)
+        self.startup_list.grid(row=1, column=0, sticky="nsew")
+        self.startup_list.grid_columnconfigure(0, weight=1)
+        return page
+
+    def _build_history(self):
+        page = card(self.container)
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(0, weight=1)
+        self.log_text = ctk.CTkTextbox(page, font=ctk.CTkFont(family=MONO, size=12), fg_color=CARD,
+                                       text_color=MUTED, wrap="none", scrollbar_button_color=LINE)
+        self.log_text.grid(row=0, column=0, sticky="nsew", padx=10, pady=10)
+        row = ctk.CTkFrame(page, fg_color="transparent")
+        row.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 14))
+        label(row, core.LOG_PATH, 11, color=DIM).pack(side="left")
         if core.IS_WINDOWS:
-            ttk.Button(row, text="Open log folder", command=lambda: os.startfile(core.app_data_dir())).pack(
-                side="left", padx=6)
+            ghost_button(row, "Open folder", lambda: os.startfile(core.app_data_dir()), width=110).pack(side="right")
+        ghost_button(row, "Refresh", self._load_log, width=90).pack(side="right", padx=6)
+        return page
 
-    # ------------------------------------------------------- background work
-    def run_bg(self, fn, done, *args):
+    # ------------------------------------------------- background work
+    def run_bg(self, fn, done):
         def worker():
             try:
-                res = fn(*args)
-                self.q.put(("done", done, res))
+                self.q.put(("done", done, fn()))
             except Exception:
                 self.q.put(("error", None, traceback.format_exc()))
         threading.Thread(target=worker, daemon=True).start()
@@ -299,11 +410,11 @@ class App(tk.Tk):
                 if kind == "done":
                     cb(payload)
                 elif kind == "progress":
-                    self.status_lbl.config(text=payload)
+                    self.status_lbl.configure(text=payload)
                 elif kind == "error":
                     core.log.error("Error: %s", payload)
                     self._set_busy(False)
-                    messagebox.showerror(core.APP_NAME, "Something went wrong:\n\n" + payload[-1500:])
+                    self.message("Something went wrong", payload[-1200:], BAD)
         except queue.Empty:
             pass
         self.after(100, self._poll_queue)
@@ -311,40 +422,43 @@ class App(tk.Tk):
     def _set_busy(self, busy, text=""):
         self.busy = busy
         state = "disabled" if busy else "normal"
-        for b in (self.scan_btn, self.quick_btn, self.clean_btn):
+        for b in (self.scan_btn, self.boost_btn, self.clean_btn, self.clear_btn):
             b.configure(state=state)
-        self.status_lbl.config(text=text)
-        self.configure(cursor="watch" if busy else "")
+        self.status_lbl.configure(text=text)
+        if busy:
+            self.spinner.pack(side="left", padx=(0, 12), before=self.scan_btn)
+            self.spinner.start()
+        else:
+            self.spinner.stop()
+            self.spinner.pack_forget()
 
-    # ------------------------------------------------------------- scanning
+    # ----------------------------------------------------------- scan
     def scan(self, then=None):
         if self.busy:
             return
-        self._set_busy(True, "Scanning… (this takes a few seconds)")
+        self._set_busy(True, "Scanning…")
 
         def work():
             self.q.put(("progress", None, "Checking memory and CPU…"))
             ov = core.get_overview(0.5)
-            self.q.put(("progress", None, "Looking at running programs…"))
+            self.q.put(("progress", None, "Looking at running apps…"))
             groups = core.scan_processes()
-            self.q.put(("progress", None, "Measuring temporary files…"))
+            self.q.put(("progress", None, "Measuring junk files…"))
             junk = [core.scan_junk_target(t) for t in core.build_junk_targets()]
             startup = core.list_startup_items() if core.IS_WINDOWS else []
             return ov, groups, junk, startup
 
         def done(res):
             self.overview, self.groups, self.junk, self.startup = res
-            keys = {g.key for g in self.groups if g.category != PROTECTED}
-            self.sel_groups &= keys
-            jkeys = {t.key for t in self.junk if not t.unavailable and t.size}
-            self.sel_junk &= jkeys
+            self.sel_groups &= {g.key for g in self.groups if g.category != PROTECTED}
+            self.sel_junk &= {t.key for t in self.junk if not t.unavailable and t.size}
             self._show_overview(self.overview)
-            self._fill_programs()
+            self._fill_heavy()
+            self._fill_apps()
             self._fill_junk()
             self._fill_memory()
             self._fill_startup()
-            self._load_log()
-            self._set_busy(False, "Last scan: " + time.strftime("%H:%M:%S"))
+            self._set_busy(False, "Updated " + time.strftime("%H:%M"))
             self._update_summary()
             if then:
                 then()
@@ -354,205 +468,271 @@ class App(tk.Tk):
     def _refresh_stats(self):
         if not self.busy:
             try:
-                ov = core.get_overview(cpu_interval=None)
-                self._show_overview(ov, verdicts=False)
+                self._show_overview(core.get_overview(cpu_interval=None), verdicts=False)
             except Exception:
                 pass
         self.after(3000, self._refresh_stats)
 
     def _show_overview(self, ov: core.Overview, verdicts=True):
         used = ov.ram_total - ov.ram_available
-        self.card_ram.set(f"{ov.ram_used_pct:.0f}% used", ov.ram_used_pct,
-                          f"{fmt_bytes(used)} of {fmt_bytes(ov.ram_total)}\n{fmt_bytes(ov.ram_available)} available",
-                          level_color(ov.ram_used_pct))
-        self.card_cpu.set(f"{ov.cpu_pct:.0f}%", ov.cpu_pct, f"{os.cpu_count()} logical cores\n ",
-                          level_color(ov.cpu_pct, 60, 85))
-        self.card_disk.set(f"{fmt_bytes(ov.disk_free)} free", ov.disk_used_pct,
-                           f"{ov.disk_used_pct:.0f}% of {fmt_bytes(ov.disk_total)} used\n ",
-                           level_color(ov.disk_used_pct, 80, 90))
+        self.g_ram.set(ov.ram_used_pct, f"{ov.ram_used_pct:.0f}%", "used",
+                       f"{fmt_bytes(used)} of {fmt_bytes(ov.ram_total)}\n{fmt_bytes(ov.ram_available)} available",
+                       level_color(ov.ram_used_pct))
+        self.g_cpu.set(ov.cpu_pct, f"{ov.cpu_pct:.0f}%", "busy", f"{os.cpu_count()} logical cores\n ",
+                       level_color(ov.cpu_pct, 60, 85))
+        self.g_disk.set(ov.disk_used_pct, f"{ov.disk_used_pct:.0f}%", "full",
+                        f"{fmt_bytes(ov.disk_free)} free\nof {fmt_bytes(ov.disk_total)}",
+                        level_color(ov.disk_used_pct, 80, 90))
         if ov.swap_total:
-            self.card_swap.set(f"{ov.swap_pct:.0f}% used", ov.swap_pct,
-                               f"{fmt_bytes(ov.swap_used)} of {fmt_bytes(ov.swap_total)}\n ",
-                               level_color(ov.swap_pct, 60, 80))
+            self.g_swap.set(ov.swap_pct, f"{ov.swap_pct:.0f}%", "used",
+                            f"{fmt_bytes(ov.swap_used)} of {fmt_bytes(ov.swap_total)}\n(disk used as RAM)",
+                            level_color(ov.swap_pct, 60, 80))
         else:
-            self.card_swap.set("off", 0, "No page file\n ", GOOD)
-        if verdicts:
-            for w in self.verdict.winfo_children():
-                w.destroy()
-            icons = {"ok": ("✔", GOOD), "warn": ("⚠", WARN), "bad": ("✖", BAD)}
-            for level, text in ov.verdicts:
-                icon, color = icons[level]
-                row = tk.Frame(self.verdict, bg=CARD)
-                row.pack(fill="x", padx=12, pady=3)
-                tk.Label(row, text=icon, bg=CARD, fg=color, font=(FONT, 11, "bold")).pack(side="left")
-                tk.Label(row, text=text, bg=CARD, fg=TEXT, font=(FONT, 10), justify="left",
-                         wraplength=px(980)).pack(side="left", padx=6)
+            self.g_swap.set(0, "Off", "", "No page file\n ", LINE)
+        if not verdicts:
+            return
+        for w in self.verdict_box.winfo_children():
+            w.destroy()
+        levels = [lv for lv, _ in ov.verdicts]
+        worst = "bad" if "bad" in levels else "warn" if "warn" in levels else "ok"
+        text, color = {"ok": ("Your PC looks healthy", GOOD), "warn": ("Your PC is a bit busy", WARN),
+                       "bad": ("Your PC is under pressure", BAD)}[worst]
+        label(self.verdict_box, text, 21, "bold", color).pack(anchor="w", pady=(0, 4))
+        icons = {"ok": ("✔", GOOD), "warn": ("▲", WARN), "bad": ("●", BAD)}
+        for level, msg in ov.verdicts:
+            row = ctk.CTkFrame(self.verdict_box, fg_color="transparent")
+            row.pack(fill="x", pady=1)
+            icon, c = icons[level]
+            label(row, icon, 12, "bold", c, width=18).pack(side="left", anchor="n")
+            label(row, msg, 13, color=MUTED, wraplength=520, justify="left", anchor="w").pack(
+                side="left", padx=6)
 
-    # ---------------------------------------------------------- tab filling
-    def _fill_programs(self):
-        tv = self.tv_prog
-        tv.delete(*tv.get_children())
+    # ------------------------------------------------------- home list
+    def _fill_heavy(self):
+        for w in self.heavy_box.winfo_children():
+            w.destroy()
+        top = [g for g in self.groups if g.category != PROTECTED and g.memory > 0][:5]
+        if not top:
+            label(self.heavy_box, "Nothing heavy running.", 13, color=MUTED).grid(row=0, column=0, sticky="w")
+            return
+        biggest = max(g.memory for g in top) or 1
+        for i, g in enumerate(top):
+            label(self.heavy_box, g.display, 13, anchor="w", width=220).grid(row=i, column=0, sticky="w", pady=4)
+            bar = ctk.CTkProgressBar(self.heavy_box, height=8, fg_color=LINE,
+                                     progress_color=BAD if g.memory > 2 * core.GB else ACCENT)
+            bar.set(g.memory / biggest)
+            bar.grid(row=i, column=1, sticky="ew", padx=14)
+            label(self.heavy_box, fmt_bytes(g.memory), 13, "bold", anchor="e", width=90).grid(row=i, column=2)
+
+    # ------------------------------------------------------------ apps
+    def _fill_apps(self):
+        for w in self.apps_list.winfo_children():
+            w.destroy()
+        self._app_rows.clear()
         now = time.time()
+        shown = hidden = 0
+        biggest = max((g.memory for g in self.groups if g.category != PROTECTED), default=1) or 1
         for g in self.groups:
-            if g.category == PROTECTED and not self.show_protected_var.get():
+            if g.category == PROTECTED and not self.show_sys_var.get():
+                hidden += 1
                 continue
-            if g.memory < 1 * core.MB and g.cpu < 0.1 and g.category == PROTECTED:
+            small = g.memory < 30 * core.MB and g.cpu < 1
+            if small and not self.show_small_var.get() and g.key not in self.sel_groups:
+                hidden += 1
                 continue
-            checked = g.key in self.sel_groups
-            sel = LOCKED if g.category == PROTECTED else (CHECKED if checked else UNCHECKED)
-            tags = []
-            if g.category == PROTECTED:
-                tags.append("protected")
-            elif g.category == CAUTION:
-                tags.append("caution")
-            if checked:
-                tags.append("checked")
-            tv.insert("", "end", iid="p:" + g.key, tags=tags, values=(
-                sel, g.display, g.count, fmt_bytes(g.memory), f"{g.cpu:.1f}%",
-                fmt_duration(now - g.oldest_start), g.category, g.reason))
+            self._app_row(g, shown, now, biggest)
+            shown += 1
+        if hidden:
+            label(self.apps_list, f"{hidden} small or Windows processes hidden. Use the switches above to "
+                                  "show them.", 12, color=DIM).grid(row=shown, column=0, pady=12)
 
-    def _toggle_program(self, event):
-        tv = self.tv_prog
-        iid = tv.identify_row(event.y) if event else tv.focus()
-        if not iid:
-            return
-        if event and tv.identify_region(event.x, event.y) == "heading":
-            return
-        key = iid[2:]
-        g = next((x for x in self.groups if x.key == key), None)
-        if not g:
-            return
-        if g.category == PROTECTED:
-            self.status_lbl.config(text=f"{g.display} is protected ({g.reason}).")
-            return
-        if key in self.sel_groups:
-            self.sel_groups.discard(key)
+    def _app_row(self, g: core.ProcGroup, i, now, biggest):
+        prot = g.category == PROTECTED
+        checked = g.key in self.sel_groups
+        row = card(self.apps_list, corner_radius=12, fg_color=CARD2 if checked else CARD,
+                   border_width=1, border_color=ACCENT if checked else CARD)
+        row.grid(row=i, column=0, sticky="ew", pady=3, padx=(0, 8))
+        self._app_cols(row)
+        var = tk.BooleanVar(value=checked)
+        if prot:
+            label(row, "○", 14, color=DIM).grid(row=0, column=0, rowspan=2, padx=(14, 0))
         else:
-            self.sel_groups.add(key)
-        checked = key in self.sel_groups
-        tags = [t for t in tv.item(iid, "tags") if t != "checked"] + (["checked"] if checked else [])
-        tv.item(iid, tags=tags)
-        tv.set(iid, "sel", CHECKED if checked else UNCHECKED)
-        tv.focus(iid)
-        self._update_summary()
-        return "break"
+            ctk.CTkCheckBox(row, text="", variable=var, width=24, checkbox_width=22, checkbox_height=22,
+                            corner_radius=6, fg_color=ACCENT, hover_color=ACCENT_H, border_color=DIM,
+                            command=lambda k=g.key, v=var: self._set_app(k, v.get())).grid(
+                row=0, column=0, rowspan=2, padx=(16, 0), pady=10)
+            self._app_rows[g.key] = row
+        name_color = DIM if prot else TEXT
+        title = g.display + (f"   ×{g.count}" if g.count > 1 else "")
+        label(row, title, 14, "bold", name_color, anchor="w", height=20).grid(
+            row=0, column=1, sticky="sw", padx=6, pady=(10, 0))
+        label(row, g.reason[0].upper() + g.reason[1:], 11, color=WARN if g.category == CAUTION else DIM,
+              anchor="w", height=16).grid(row=1, column=1, sticky="nw", padx=6, pady=(0, 10))
+        memf = ctk.CTkFrame(row, fg_color="transparent")
+        memf.grid(row=0, column=2, rowspan=2, sticky="w", padx=6)
+        label(memf, fmt_bytes(g.memory), 13, "bold", name_color, anchor="w", height=18).pack(anchor="w")
+        bar = ctk.CTkProgressBar(memf, height=5, width=150, fg_color=LINE,
+                                 progress_color=DIM if prot else (BAD if g.memory > 2 * core.GB else ACCENT))
+        bar.set(min(1.0, g.memory / biggest))
+        bar.pack(anchor="w", pady=(3, 0))
+        label(row, f"{g.cpu:.1f}%", 13, color=WARN if g.cpu >= 20 else name_color).grid(
+            row=0, column=3, rowspan=2, sticky="e", padx=6)
+        label(row, fmt_duration(now - g.oldest_start), 12, color=MUTED).grid(
+            row=0, column=4, rowspan=2, sticky="e", padx=6)
+        pc = {PROTECTED: DIM, CAUTION: WARN}.get(g.category, GOOD)
+        ptext = {PROTECTED: "Protected", CAUTION: "Careful"}.get(g.category, "Safe to close")
+        pill(row, ptext, pc).grid(row=0, column=5, rowspan=2, sticky="w", padx=6)
+        if not prot:  # click anywhere on the row to tick it
+            def toggle(_e, k=g.key, v=var):
+                v.set(not v.get())
+                self._set_app(k, v.get())
+            for w in [row] + list(row.winfo_children()) + list(memf.winfo_children()):
+                if not isinstance(w, ctk.CTkCheckBox):
+                    w.bind("<Button-1>", toggle)
 
+    def _set_app(self, key, on):
+        (self.sel_groups.add if on else self.sel_groups.discard)(key)
+        row = self._app_rows.get(key)
+        if row:
+            row.configure(fg_color=CARD2 if on else CARD, border_color=ACCENT if on else CARD)
+        self._update_summary()
+
+    # ------------------------------------------------------------ junk
     def _fill_junk(self):
-        tv = self.tv_junk
-        tv.delete(*tv.get_children())
-        for t in self.junk:
-            note = t.unavailable or (f"{t.skipped_recent} recent file(s) kept" if t.skipped_recent else "")
-            note = (note + " — " if note else "") + t.description
+        for w in self.junk_list.winfo_children():
+            w.destroy()
+        self._junk_rows.clear()
+        for i, t in enumerate(self.junk):
             usable = not t.unavailable and t.size > 0
             checked = t.key in self.sel_junk
-            tags = ([] if usable else ["off"]) + (["checked"] if checked else [])
-            sel = (CHECKED if checked else UNCHECKED) if usable else "–"
-            nfiles = str(len(t.files)) if t.special != "recyclebin" else ("-" if not t.files else "items")
-            tv.insert("", "end", iid="j:" + t.key, tags=tags,
-                      values=(sel, t.title, nfiles, fmt_bytes(t.size), note))
+            row = card(self.junk_list, corner_radius=12, fg_color=CARD2 if checked else CARD,
+                       border_width=1, border_color=ACCENT if checked else CARD)
+            row.grid(row=i, column=0, sticky="ew", pady=4, padx=(0, 8))
+            row.grid_columnconfigure(1, weight=1)
+            var = tk.BooleanVar(value=checked)
+            if usable:
+                ctk.CTkCheckBox(row, text="", variable=var, width=24, checkbox_width=22, checkbox_height=22,
+                                corner_radius=6, fg_color=ACCENT, hover_color=ACCENT_H, border_color=DIM,
+                                command=lambda k=t.key, v=var: self._set_junk(k, v.get())).grid(
+                    row=0, column=0, rowspan=2, padx=(16, 4))
+                self._junk_rows[t.key] = row
+            else:
+                label(row, "–", 14, color=DIM, width=24).grid(row=0, column=0, rowspan=2, padx=(16, 4))
+            label(row, t.title, 15, "bold", TEXT if usable else DIM, anchor="w").grid(
+                row=0, column=1, sticky="w", padx=8, pady=(12, 0))
+            note = t.description
+            if t.unavailable:
+                note = t.unavailable[0].upper() + t.unavailable[1:] + ". " + note
+            elif t.skipped_recent:
+                note += f" ({t.skipped_recent} recent file(s) will be kept.)"
+            label(row, note, 12, color=WARN if t.unavailable else MUTED, anchor="w", justify="left",
+                  wraplength=560).grid(row=1, column=1, sticky="w", padx=8, pady=(0, 12))
+            sizef = ctk.CTkFrame(row, fg_color="transparent")
+            sizef.grid(row=0, column=2, rowspan=2, padx=10)
+            label(sizef, fmt_bytes(t.size) if t.size else "Empty", 18, "bold",
+                  TEXT if usable else DIM, anchor="e", height=24).pack(anchor="e")
+            if t.special != "recyclebin":
+                label(sizef, f"{len(t.files)} files", 11, color=MUTED, anchor="e", height=14).pack(anchor="e")
+            if t.files and t.special != "recyclebin":
+                ghost_button(row, "View files", lambda tt=t: self.view_files(tt), width=100).grid(
+                    row=0, column=3, rowspan=2, padx=(4, 16))
+            else:
+                ctk.CTkFrame(row, fg_color="transparent", width=100, height=1).grid(
+                    row=0, column=3, rowspan=2, padx=(4, 16))
 
-    def _toggle_junk(self, event):
-        tv = self.tv_junk
-        iid = tv.identify_row(event.y)
-        if not iid or tv.identify_region(event.x, event.y) == "heading":
-            return
-        tv.focus(iid)
-        tv.selection_set(iid)
-        t = next((x for x in self.junk if x.key == iid[2:]), None)
-        if not t:
-            return
-        self.junk_desc.config(text=t.description)
-        if t.unavailable or not t.size:
-            self.status_lbl.config(text=f"{t.title}: " + (t.unavailable or "nothing to clean"))
-            return "break"
-        if t.key in self.sel_junk:
-            self.sel_junk.discard(t.key)
-        else:
-            self.sel_junk.add(t.key)
-        checked = t.key in self.sel_junk
-        tags = [x for x in tv.item(iid, "tags") if x != "checked"] + (["checked"] if checked else [])
-        tv.item(iid, tags=tags)
-        tv.set(iid, "sel", CHECKED if checked else UNCHECKED)
+    def _set_junk(self, key, on):
+        (self.sel_junk.add if on else self.sel_junk.discard)(key)
+        row = self._junk_rows.get(key)
+        if row:
+            row.configure(fg_color=CARD2 if on else CARD, border_color=ACCENT if on else CARD)
         self._update_summary()
-        return "break"
 
-    def view_junk_files(self):
-        iid = self.tv_junk.focus()
-        t = next((x for x in self.junk if "j:" + x.key == iid), None)
-        if not t:
-            messagebox.showinfo(core.APP_NAME, "Click a location in the list first.")
-            return
-        win = tk.Toplevel(self)
-        win.title(f"Files in: {t.title}")
-        win.geometry(f"{px(900)}x{px(520)}")
-        win.configure(bg=CARD)
+    def view_files(self, t: core.JunkTarget):
+        win = self._dialog(f"Files in {t.title}", 920, 580)
         shown = t.files[:2000]
-        head = f"{len(t.files)} file(s), {fmt_bytes(t.size)} total. Biggest first"
+        head = f"{len(t.files)} files  ·  {fmt_bytes(t.size)}  ·  biggest first"
         if len(t.files) > len(shown):
-            head += f" (showing the first {len(shown)})"
-        tk.Label(win, text=head + ".", bg=CARD, fg=TEXT, font=(FONT, 10)).pack(anchor="w", padx=10, pady=8)
-        if t.roots:
-            tk.Label(win, text="Folders: " + "; ".join(t.roots[:6]) + (" …" if len(t.roots) > 6 else ""),
-                     bg=CARD, fg=MUTED, font=(FONT, 9), wraplength=px(860), justify="left").pack(anchor="w", padx=10)
-        frame = tk.Frame(win, bg=CARD)
-        frame.pack(fill="both", expand=True, padx=10, pady=8)
-        tv = ttk.Treeview(frame, columns=("size", "path"), show="headings")
+            head += f" (showing first {len(shown)})"
+        label(win, t.title, 21, "bold").pack(anchor="w", padx=24, pady=(20, 0))
+        label(win, head, 13, color=MUTED).pack(anchor="w", padx=24)
+        frame = card(win)
+        frame.pack(fill="both", expand=True, padx=24, pady=12)
+        st = ttk.Style(win)
+        st.theme_use("clam")
+        scale = ctk.ScalingTracker.get_widget_scaling(frame)
+        st.configure("Dark.Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT, borderwidth=0,
+                     rowheight=int(26 * scale), font=(FONT, 10))
+        st.configure("Dark.Treeview.Heading", background=CARD2, foreground=MUTED, borderwidth=0, relief="flat",
+                     font=(FONT, 10, "bold"))
+        st.map("Dark.Treeview", background=[("selected", CARD2)], foreground=[("selected", TEXT)])
+        st.map("Dark.Treeview.Heading", background=[("active", LINE)])
+        tv = ttk.Treeview(frame, columns=("size", "path"), show="headings", style="Dark.Treeview")
         tv.heading("size", text="Size")
         tv.heading("path", text="File")
-        tv.column("size", width=px(90), anchor="e", stretch=False)
-        tv.column("path", width=px(760), anchor="w")
-        sb = ttk.Scrollbar(frame, command=tv.yview)
+        tv.column("size", width=int(90 * scale), anchor="e", stretch=False)
+        tv.column("path", width=int(740 * scale), anchor="w")
+        sb = ctk.CTkScrollbar(frame, command=tv.yview, button_color=LINE)
         tv.configure(yscrollcommand=sb.set)
-        tv.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        tv.pack(side="left", fill="both", expand=True, padx=(12, 0), pady=12)
+        sb.pack(side="right", fill="y", padx=4, pady=12)
         for path, size in shown:
             tv.insert("", "end", values=(fmt_bytes(size), path))
-        ttk.Button(win, text="Close", command=win.destroy).pack(pady=(0, 10))
+        ghost_button(win, "Close", win.destroy, width=110).pack(pady=(0, 18))
 
+    # ---------------------------------------------------------- memory
     def _fill_memory(self):
         ov = self.overview
         if ov is None:
             return
         if ov.standby is not None:
-            self.mem_info.config(text=f"Standby cache right now: {fmt_bytes(ov.standby)}     "
-                                      f"Completely empty RAM: {fmt_bytes(ov.ram_free)}")
-        elif core.IS_WINDOWS:
-            self.mem_info.config(text="Standby cache size: shown when running as admin "
-                                      "(use 'Restart as admin' at the top).")
+            self.mem_standby.configure(text=fmt_bytes(ov.standby))
         else:
-            self.mem_info.config(text="This feature is only available on Windows.")
+            self.mem_standby.configure(text="Needs admin" if core.IS_WINDOWS else "Windows only")
+        self.mem_free.configure(text=fmt_bytes(ov.ram_free))
         can = core.IS_WINDOWS and core.is_admin()
-        self.purge_chk.configure(state="normal" if can else "disabled")
+        self.purge_switch.configure(state="normal" if can else "disabled")
         if not can:
             self.purge_var.set(False)
+            self.purge_note.configure(text="Needs admin rights. Use “Restart as admin” in the sidebar."
+                                      if core.IS_WINDOWS else "Only available on Windows.")
+        else:
+            self.purge_note.configure(text="")
 
+    # --------------------------------------------------------- startup
     def _fill_startup(self):
-        tv = self.tv_start
-        tv.delete(*tv.get_children())
+        for w in self.startup_list.winfo_children():
+            w.destroy()
         if not core.IS_WINDOWS:
-            tv.insert("", "end", values=("(Windows only)", "", "", ""))
+            label(self.startup_list, "Startup apps can only be managed on Windows.", 13, color=MUTED).grid(
+                row=0, column=0, pady=20)
+            return
+        if not self.startup:
+            label(self.startup_list, "No startup apps found.", 13, color=MUTED).grid(row=0, column=0, pady=20)
             return
         for i, s in enumerate(self.startup):
-            tv.insert("", "end", iid=f"s:{i}", tags=[] if s.enabled else ["off"],
-                      values=(s.name, "Enabled" if s.enabled else "Disabled", s.source, s.command))
+            row = card(self.startup_list, corner_radius=12)
+            row.grid(row=i, column=0, sticky="ew", pady=3, padx=(0, 8))
+            row.grid_columnconfigure(0, weight=1)
+            label(row, s.name, 14, "bold", anchor="w", height=20).grid(row=0, column=0, sticky="w",
+                                                                        padx=20, pady=(10, 0))
+            cmd = s.command if len(s.command) < 110 else s.command[:107] + "…"
+            label(row, cmd, 11, color=DIM, anchor="w", height=16).grid(row=1, column=0, sticky="w",
+                                                                       padx=20, pady=(0, 10))
+            label(row, s.source + ("  ·  admin" if s.needs_admin else ""), 12, color=MUTED).grid(
+                row=0, column=1, rowspan=2, padx=12)
+            var = tk.BooleanVar(value=s.enabled)
+            state = label(row, "On" if s.enabled else "Off", 12, "bold", GOOD if s.enabled else DIM, width=30)
+            state.grid(row=0, column=2, rowspan=2)
+            ctk.CTkSwitch(row, text="", variable=var, width=50, progress_color=ACCENT, fg_color=LINE,
+                          command=lambda it=s, v=var, lb=state: self._toggle_startup(it, v, lb)).grid(
+                row=0, column=3, rowspan=2, padx=(4, 16))
 
-    def set_startup(self, enabled: bool):
-        sel = self.tv_start.selection()
-        if not sel:
-            messagebox.showinfo(core.APP_NAME, "Select one or more startup apps in the list first.")
-            return
-        errors = []
-        for iid in sel:
-            if not iid.startswith("s:"):
-                continue
-            item = self.startup[int(iid[2:])]
-            ok, msg = core.set_startup_enabled(item, enabled)
-            if not ok:
-                errors.append(f"{item.name}: {msg}")
-        self._fill_startup()
-        self._load_log()
-        if errors:
-            messagebox.showwarning(core.APP_NAME, "Some items could not be changed:\n\n" + "\n".join(errors))
+    def _toggle_startup(self, item, var, lbl):
+        ok, msg = core.set_startup_enabled(item, var.get())
+        if not ok:
+            var.set(item.enabled)
+            self.message("Couldn't change that startup app", f"{item.name}: {msg}", WARN)
+        lbl.configure(text="On" if item.enabled else "Off", text_color=GOOD if item.enabled else DIM)
 
     def _load_log(self):
         try:
@@ -566,7 +746,7 @@ class App(tk.Tk):
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
-    # -------------------------------------------------------------- summary
+    # --------------------------------------------------------- summary
     def _selection(self):
         groups = [g for g in self.groups if g.key in self.sel_groups]
         junk = [t for t in self.junk if t.key in self.sel_junk]
@@ -576,15 +756,53 @@ class App(tk.Tk):
         groups, junk, purge = self._selection()
         parts = []
         if groups:
-            parts.append(f"{len(groups)} program(s) (~{fmt_bytes(sum(g.memory for g in groups))} RAM)")
+            n = len(groups)
+            parts.append(f"{n} app{'s' if n > 1 else ''} (~{fmt_bytes(sum(g.memory for g in groups))})")
         if junk:
-            parts.append(f"{len(junk)} junk location(s) ({fmt_bytes(sum(t.size for t in junk))})")
+            parts.append(f"{fmt_bytes(sum(t.size for t in junk))} of junk files")
         if purge:
-            parts.append("standby memory cache")
-        self.summary_lbl.config(text="Selected: " + ", ".join(parts) if parts else
-                                "Nothing selected yet. Tick items in the tabs below, or try Quick Boost.")
+            parts.append("memory cache")
+        if parts:
+            self.summary_lbl.configure(text="Selected:   " + "   ·   ".join(parts), text_color=TEXT)
+        else:
+            self.summary_lbl.configure(text="Nothing selected yet. Tick items on any page, or try Quick Boost.",
+                                       text_color=MUTED)
 
-    # ---------------------------------------------------------- quick boost
+    def clear_selection(self):
+        self.sel_groups.clear()
+        self.sel_junk.clear()
+        self.purge_var.set(False)
+        self._fill_apps()
+        self._fill_junk()
+        self._update_summary()
+
+    # ---------------------------------------------------------- dialogs
+    def _dialog(self, title, w, h) -> ctk.CTkToplevel:
+        win = ctk.CTkToplevel(self, fg_color=BG)
+        win.title(title)
+        win.geometry(f"{w}x{h}")
+        win.transient(self)
+
+        def focus():
+            try:
+                win.lift()
+                win.focus_force()
+                win.grab_set()
+            except tk.TclError:
+                pass
+        win.after(150, focus)
+        return win
+
+    def message(self, title, text, color=TEXT):
+        win = self._dialog(title, 520, 280)
+        label(win, title, 18, "bold", color).pack(anchor="w", padx=24, pady=(22, 8))
+        label(win, text, 13, color=MUTED, wraplength=460, justify="left").pack(anchor="w", padx=24)
+        primary_button(win, "OK", win.destroy, width=110, height=38).pack(side="bottom", pady=20)
+
+    def restart_admin(self):
+        if core.relaunch_as_admin():
+            self.destroy()
+
     def quick_boost(self):
         if self.busy:
             return
@@ -593,108 +811,107 @@ class App(tk.Tk):
             self.sel_groups.clear()
             self.sel_junk = {t.key for t in self.junk if t.quick_boost and not t.unavailable and t.size > 0}
             self.purge_var.set(core.IS_WINDOWS and core.is_admin())
-            self._fill_programs()
+            self._fill_apps()
             self._fill_junk()
             self._update_summary()
             self.review(quick=True)
 
         self.scan(then=pick)
 
-    def restart_admin(self):
-        if core.relaunch_as_admin():
-            self.destroy()
-
-    # --------------------------------------------------------------- review
     def review(self, quick=False):
         groups, junk, purge = self._selection()
         if not (groups or junk or purge):
             if quick:
-                messagebox.showinfo(core.APP_NAME, "Quick Boost found nothing safe to clear automatically.\n\n"
-                                                   "Your best option is to close heavy programs on the Programs tab.")
+                self.message("Nothing to clear automatically",
+                             "Quick Boost found no junk worth clearing. The biggest win now is closing a heavy "
+                             "app on the Apps page.")
             else:
-                messagebox.showinfo(core.APP_NAME, "Nothing is selected yet.\n\nTick programs on the Programs tab "
-                                                   "or locations on the Junk files tab, or click Quick Boost.")
+                self.message("Nothing selected", "Tick apps on the Apps page or locations on the Junk files "
+                                                 "page, or click Quick Boost.")
             return
+        win = self._dialog("Review before cleaning", 760, 680)
+        label(win, "Review before cleaning", 22, "bold").pack(anchor="w", padx=26, pady=(22, 0))
+        label(win, "Nothing has changed yet. This is exactly what will happen.", 13, color=MUTED).pack(
+            anchor="w", padx=26)
 
-        win = tk.Toplevel(self)
-        win.title("Review: this is exactly what will be cleared")
-        win.geometry(f"{px(820)}x{px(600)}")
-        win.configure(bg=CARD)
-        win.transient(self)
-        win.grab_set()
-        tk.Label(win, text="Please review before anything happens", bg=CARD, fg=TEXT,
-                 font=(FONT, 14, "bold")).pack(anchor="w", padx=16, pady=(14, 2))
-        tk.Label(win, text="Nothing has been changed yet. Click 'Clean now' to go ahead, or Cancel.",
-                 bg=CARD, fg=MUTED, font=(FONT, 10)).pack(anchor="w", padx=16)
+        foot = card(win, corner_radius=14)
+        foot.pack(side="bottom", fill="x", padx=24, pady=(0, 20))
+        body = ctk.CTkScrollableFrame(win, fg_color="transparent", scrollbar_button_color=LINE)
+        body.pack(fill="both", expand=True, padx=20, pady=12)
 
-        txt = tk.Text(win, wrap="word", font=(FONT, 10), relief="flat", bg="#fafafa", padx=12, pady=10)
-        txt.tag_configure("h", font=(FONT, 11, "bold"), spacing1=8, spacing3=4)
-        txt.tag_configure("warn", foreground=WARN)
-        txt.tag_configure("muted", foreground=MUTED)
-        txt.tag_configure("total", font=(FONT, 11, "bold"), foreground=ACCENT, spacing1=10)
+        def section(title, icon):
+            label(body, f"{icon}   {title}", 15, "bold").pack(anchor="w", pady=(10, 6), padx=4)
+            box = card(body, corner_radius=12)
+            box.pack(fill="x", padx=4)
+            return box
 
-        ram_est = 0
+        def item(box, left, right="", note="", note_color=MUTED):
+            r = ctk.CTkFrame(box, fg_color="transparent")
+            r.pack(fill="x", padx=16, pady=(8, 0 if note else 8))
+            label(r, left, 13, anchor="w").pack(side="left")
+            if right:
+                label(r, right, 13, "bold", anchor="e").pack(side="right")
+            if note:
+                label(box, note, 12, color=note_color, anchor="w", justify="left", wraplength=620).pack(
+                    anchor="w", padx=16, pady=(0, 8))
+
+        def hint(text, color=MUTED):
+            label(body, text, 12, color=color, wraplength=660, justify="left").pack(anchor="w", padx=8, pady=(6, 0))
+
+        ram_est = disk_est = 0
         if groups:
-            txt.insert("end", f"Programs to close ({len(groups)})\n", "h")
+            n = len(groups)
+            box = section(f"Close {n} app{'s' if n > 1 else ''}", "▦")
             for g in groups:
                 ram_est += g.memory
-                txt.insert("end", f"  • {g.display}  —  {g.count} process(es), ~{fmt_bytes(g.memory)}\n")
-                if g.category == CAUTION:
-                    txt.insert("end", f"      ⚠ {g.reason}. Save your work in it first.\n", "warn")
+                warn = (f"▲ {g.reason[0].upper() + g.reason[1:]}. Save your work first."
+                        if g.category == CAUTION else "")
+                item(box, g.display + (f"  ({g.count} processes)" if g.count > 1 else ""),
+                     "~" + fmt_bytes(g.memory), warn, WARN)
             if self.force_var.get():
-                txt.insert("end", "  Programs that don't close within 8 seconds will be FORCE-closed "
-                                  "(unsaved work lost).\n", "warn")
+                hint("Apps that don't close within 8 seconds will be FORCE-closed (unsaved work lost).", WARN)
             else:
-                txt.insert("end", "  Programs are asked to close normally. If one asks 'Save changes?', "
-                                  "answer it, or it stays open.\n", "muted")
-        disk_est = 0
+                hint("Apps are asked to close normally. If one asks “Save changes?”, answer it.")
         if junk:
-            txt.insert("end", "Files to delete\n", "h")
+            box = section("Delete junk files", "♲")
             for t in junk:
                 disk_est += t.size
-                count = "" if t.special == "recyclebin" else f"{len(t.files)} files, "
-                txt.insert("end", f"  • {t.title}  —  {count}{fmt_bytes(t.size)}\n")
-                biggest = [p for p, _ in t.files[:3]] if t.special != "recyclebin" else []
-                for p in biggest:
-                    txt.insert("end", f"        e.g. {p}\n", "muted")
-            txt.insert("end", "  (Use 'View files' on the Junk files tab to see every file.) "
-                              "Files in use are skipped.\n", "muted")
+                ex = ""
+                if t.special != "recyclebin" and t.files:
+                    ex = "e.g.  " + "\n         ".join(p for p, _ in t.files[:2])
+                item(box, t.title + ("" if t.special == "recyclebin" else f"  ({len(t.files)} files)"),
+                     fmt_bytes(t.size), ex, DIM)
+            hint("Files in use are skipped automatically.")
         if purge:
-            txt.insert("end", "Memory cache\n", "h")
-            sb = self.overview.standby if self.overview else None
-            txt.insert("end", "  • Clear the Windows standby cache" +
-                       (f" (~{fmt_bytes(sb)})" if sb else "") + "\n")
-            txt.insert("end", "    This raises 'free' RAM; apps may reopen slightly slower for a while.\n", "muted")
-
-        txt.insert("end", f"\nExpected: about {fmt_bytes(ram_est)} RAM and {fmt_bytes(disk_est)} disk space freed"
-                   + (" (plus the standby cache)" if purge else "") + ".\n", "total")
-
+            box = section("Clear memory cache", "◎")
+            sbs = self.overview.standby if self.overview else None
+            item(box, "Windows standby cache", "~" + fmt_bytes(sbs) if sbs else "",
+                 "Raises free RAM. Apps may reopen a little slower for a while.")
         if quick and not groups:
-            heavy = [g for g in self.groups if g.category != PROTECTED][:4]
+            heavy = [g for g in self.groups if g.category != PROTECTED][:3]
             if heavy:
-                txt.insert("end", "\nNot selected, but using the most memory right now:\n", "h")
+                box = section("Tip: these use the most memory (not selected)", "ℹ")
                 for g in heavy:
-                    txt.insert("end", f"  • {g.display}  —  ~{fmt_bytes(g.memory)}\n")
-                txt.insert("end", "Closing one of these will free far more RAM than cleaning. You can tick them "
-                                  "on the Programs tab.\n", "muted")
-        txt.configure(state="disabled")
-        txt.pack(fill="both", expand=True, padx=16, pady=10)
+                    item(box, g.display, fmt_bytes(g.memory))
+                hint("Closing one of these frees far more RAM. Tick them on the Apps page.")
 
-        btns = tk.Frame(win, bg=CARD)
-        btns.pack(fill="x", padx=16, pady=(0, 14))
-        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="right")
+        txt = f"Expected:  ~{fmt_bytes(ram_est)} RAM   ·   {fmt_bytes(disk_est)} disk"
+        if purge:
+            txt += "   ·   + cache"
+        label(foot, txt, 14, "bold", BLUE).pack(side="left", padx=20, pady=14)
 
         def go():
             win.destroy()
             self.clean(groups, junk, purge)
 
-        ttk.Button(btns, text="Clean now", style="Accent.TButton", command=go).pack(side="right", padx=8)
+        primary_button(foot, "Clean now", go, width=140).pack(side="right", padx=(6, 14), pady=10)
+        ghost_button(foot, "Cancel", win.destroy, width=100).pack(side="right")
 
-    # ---------------------------------------------------------------- clean
+    # ------------------------------------------------------------ clean
     def clean(self, groups, junk, purge):
         force = bool(self.force_var.get())
         self._set_busy(True, "Cleaning…")
-        core.log.info("=== Clean started: %d program(s), %d junk location(s), purge=%s, force=%s ===",
+        core.log.info("=== Clean started: %d app(s), %d junk location(s), purge=%s, force=%s ===",
                       len(groups), len(junk), purge, force)
 
         def work():
@@ -707,7 +924,7 @@ class App(tk.Tk):
                 self.q.put(("progress", None, f"Deleting {t.title}…"))
                 results["junk"].append(core.delete_junk_target(t))
             if purge:
-                self.q.put(("progress", None, "Clearing standby memory…"))
+                self.q.put(("progress", None, "Clearing memory cache…"))
                 results["purge"] = core.purge_standby_list()
                 core.log.info("Standby purge: %s", results["purge"])
             self.q.put(("progress", None, "Measuring the result…"))
@@ -729,45 +946,39 @@ class App(tk.Tk):
         self.run_bg(work, done)
 
     def show_results(self, before: core.Overview, after: core.Overview, results):
-        win = tk.Toplevel(self)
-        win.title("Done: before and after")
-        win.geometry(f"{px(760)}x{px(560)}")
-        win.configure(bg=CARD)
-        win.transient(self)
+        win = self._dialog("Done", 740, 640)
         freed_disk = sum(r.get("freed", 0) for r in results["junk"])
-        ram_gain = after.ram_available - before.ram_available
-        headline = []
-        if ram_gain > 50 * core.MB:
-            headline.append(f"{fmt_bytes(ram_gain)} more RAM available")
-        if freed_disk:
-            headline.append(f"{fmt_bytes(freed_disk)} disk space freed")
-        tk.Label(win, text="✔ " + (" · ".join(headline) if headline else "Done"), bg=CARD, fg=GOOD,
-                 font=(FONT, 15, "bold")).pack(anchor="w", padx=16, pady=(14, 8))
+        ram_gain = max(0, after.ram_available - before.ram_available)
+        label(win, "✔  All done", 24, "bold", GOOD).pack(anchor="w", padx=26, pady=(22, 2))
+        label(win, "Here's the difference.", 13, color=MUTED).pack(anchor="w", padx=26)
 
-        tbl = ttk.Treeview(win, columns=("what", "before", "after", "change"), show="headings", height=5)
-        for c, t, w in (("what", "", 230), ("before", "Before", 140), ("after", "After", 140),
-                        ("change", "Change", 140)):
-            tbl.heading(c, text=t)
-            tbl.column(c, width=px(w), anchor="w" if c == "what" else "e")
+        tiles = ctk.CTkFrame(win, fg_color="transparent")
+        tiles.pack(fill="x", padx=22, pady=14)
+        tiles.grid_columnconfigure((0, 1, 2), weight=1, uniform="t")
+        for i, (title, big, small, color) in enumerate((
+            ("RAM FREED", fmt_bytes(ram_gain),
+             f"{fmt_bytes(before.ram_available)} → {fmt_bytes(after.ram_available)} free", ACCENT),
+            ("DISK FREED", fmt_bytes(freed_disk), f"{fmt_bytes(after.disk_free)} free now", BLUE),
+            ("RAM USED", f"{after.ram_used_pct:.0f}%", f"was {before.ram_used_pct:.0f}%",
+             level_color(after.ram_used_pct)),
+        )):
+            t = card(tiles)
+            t.grid(row=0, column=i, sticky="nsew", padx=4)
+            label(t, title, 11, "bold", MUTED).pack(anchor="w", padx=18, pady=(16, 0))
+            label(t, big, 28, "bold", color).pack(anchor="w", padx=18)
+            label(t, small, 11, color=MUTED).pack(anchor="w", padx=18, pady=(0, 16))
 
-        def row(label, b, a, fmt):
-            d = a - b
-            sign = "+" if d > 0 else ""
-            tbl.insert("", "end", values=(label, fmt(b), fmt(a), sign + fmt(d)))
+        primary_button(win, "Done", win.destroy, width=140).pack(side="bottom", pady=(0, 20))
+        body = ctk.CTkScrollableFrame(win, fg_color=CARD, corner_radius=14, scrollbar_button_color=LINE)
+        body.pack(fill="both", expand=True, padx=26, pady=(0, 14))
 
-        row("RAM available", before.ram_available, after.ram_available, fmt_bytes)
-        row("RAM used", before.ram_used_pct, after.ram_used_pct, lambda v: f"{v:.0f}%")
-        row("Completely empty RAM", before.ram_free, after.ram_free, fmt_bytes)
-        row(f"Free space on {before.disk_path}", before.disk_free, after.disk_free, fmt_bytes)
-        tbl.pack(fill="x", padx=16)
+        def line(text, color=TEXT, bold=False, pad=2):
+            label(body, text, 13, "bold" if bold else "normal", color, anchor="w", justify="left",
+                  wraplength=620).pack(anchor="w", padx=12, pady=pad)
 
-        txt = tk.Text(win, wrap="word", font=(FONT, 10), relief="flat", bg="#fafafa", padx=12, pady=10, height=12)
-        txt.tag_configure("h", font=(FONT, 10, "bold"), spacing1=6)
-        txt.tag_configure("warn", foreground=WARN)
         if results["programs"]:
-            txt.insert("end", "Programs\n", "h")
+            line("Apps", bold=True, pad=(12, 2))
             for r in results["programs"]:
-                line = f"  • {r['name']}: "
                 bits = []
                 if r["closed"]:
                     bits.append(f"{r['closed']} closed")
@@ -775,28 +986,23 @@ class App(tk.Tk):
                     bits.append(f"{r['forced']} force-closed")
                 if r["still_running"]:
                     bits.append(f"{r['still_running']} still running")
-                txt.insert("end", line + (", ".join(bits) or "already closed") + "\n",
-                           "warn" if r["still_running"] else "")
+                line(f"•  {r['name']}: " + (", ".join(bits) or "already closed"),
+                     WARN if r["still_running"] else TEXT)
                 if r["still_running"]:
-                    txt.insert("end", "      It may be waiting for you to save, or it's running as a background "
-                                      "service. Check its window, or enable force-close.\n", "warn")
+                    line("    It may be waiting for you to save. Check its window, or turn on force-close.", MUTED)
         if results["junk"]:
-            txt.insert("end", "Files\n", "h")
+            line("Files", bold=True, pad=(12, 2))
             for r in results["junk"]:
-                extra = f", {r['failed']} in use (skipped)" if r.get("failed") else ""
                 if r.get("skipped"):
-                    txt.insert("end", f"  • {r['title']}: skipped ({r['skipped']})\n", "warn")
+                    line(f"•  {r['title']}: skipped ({r['skipped']})", WARN)
                 else:
-                    txt.insert("end", f"  • {r['title']}: {r['deleted']} deleted, "
-                                      f"{fmt_bytes(r['freed'])} freed{extra}\n")
+                    extra = f"  ·  {r['failed']} in use, skipped" if r.get("failed") else ""
+                    line(f"•  {r['title']}: {r['deleted']} deleted, {fmt_bytes(r['freed'])} freed{extra}")
         if results["purge"]:
             ok, msg = results["purge"]
-            txt.insert("end", "Memory cache\n", "h")
-            txt.insert("end", f"  • {msg}\n", "" if ok else "warn")
-        txt.insert("end", "\nEverything above is also saved on the History tab.\n")
-        txt.configure(state="disabled")
-        txt.pack(fill="both", expand=True, padx=16, pady=10)
-        ttk.Button(win, text="OK", style="Accent.TButton", command=win.destroy).pack(pady=(0, 14))
+            line("Memory cache", bold=True, pad=(12, 2))
+            line("•  " + msg, TEXT if ok else WARN)
+        line("Saved to History.", MUTED, pad=(12, 12))
 
 
 def main():

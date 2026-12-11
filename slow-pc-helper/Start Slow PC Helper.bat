@@ -33,11 +33,11 @@ rem --- check tkinter (the window toolkit, included with python.org Python) -
     exit /b 1
 )
 
-rem --- install psutil once ----------------------------------------------
-%PY% -c "import psutil" >nul 2>nul || (
-    echo Installing the one package this app needs ^(psutil^)...
-    %PY% -m pip install --user --disable-pip-version-check psutil || (
-        echo Could not install psutil. Check your internet connection and try again.
+rem --- install the two packages once ----------------------------------
+%PY% -c "import psutil, customtkinter" >nul 2>nul || (
+    echo Installing the packages this app needs ^(psutil, customtkinter^)...
+    %PY% -m pip install --user --disable-pip-version-check -r "%~dp0requirements.txt" || (
+        echo Could not install the packages. Check your internet connection and try again.
         pause
         exit /b 1
     )
